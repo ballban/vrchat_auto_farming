@@ -53,12 +53,12 @@ CONFIG_PATH = Path(__file__).with_name("fishing_config.json")
 
 
 class FishingState(str, Enum):
-    IDLE = "待机"
-    CASTING = "抛竿中"
-    SETTLING = "稳定水面"
-    WAITING_BITE = "等待咬钩"
-    REELING = "收杆中"
-    COOLDOWN = "冷却中"
+    IDLE = "待機"
+    CASTING = "キャスト中"
+    SETTLING = "水面安定待ち"
+    WAITING_BITE = "アタリ待機中"
+    REELING = "巻き上げ中"
+    COOLDOWN = "クールダウン"
 
 
 @dataclass
@@ -123,7 +123,7 @@ class ROIPreviewWidget(QWidget):
         self._drag_start = QPoint()
         self._drag_end = QPoint()
         self._is_spike = False
-        self._placeholder = "尚未捕获画面：请选择 VRChat 窗口（不要最小化）"
+        self._placeholder = "画面未取得：VRChat ウィンドウを選択してください（最小化不可）"
 
     def set_roi(self, roi_norm: tuple[float, float, float, float]) -> None:
         self._roi_norm = roi_norm
@@ -264,13 +264,13 @@ class ScoreChartWidget(QWidget):
 
         p.setPen(QColor(200, 205, 215))
         latest = self._scores[-1] if self._scores else 0.0
-        p.drawText(8, 16, f"当前波动: {latest:.1f}   阈值: {self._threshold:.1f}   峰值上限: {peak:.0f}")
+        p.drawText(8, 16, f"現在の変動: {latest:.1f}   しきい値: {self._threshold:.1f}   上限: {peak:.0f}")
 
 
 class AutoFishingWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("VRChat ぽこぽこファーム 后台自动钓鱼 MVP")
+        self.setWindowTitle("VRChat ぽこぽこファーム バックグラウンド自動釣り")
         self.resize(1060, 680)
 
         self.cfg = load_config()
@@ -308,17 +308,17 @@ class AutoFishingWindow(QMainWindow):
         main_layout.addLayout(left_col, stretch=3)
 
         top_bar = QHBoxLayout()
-        top_bar.addWidget(QLabel("目标窗口:"))
+        top_bar.addWidget(QLabel("対象ウィンドウ:"))
         self.win_combo = QComboBox()
         self.win_combo.currentIndexChanged.connect(self._on_window_selected)
         top_bar.addWidget(self.win_combo, stretch=1)
 
-        self.refresh_btn = QPushButton("刷新窗口")
+        self.refresh_btn = QPushButton("ウィンドウ更新")
         self.refresh_btn.clicked.connect(self._refresh_windows)
         top_bar.addWidget(self.refresh_btn)
         left_col.addLayout(top_bar)
 
-        tip = QLabel("提示：在下方画面上按住左键拖拽框选「浮漂 / 水花 / 上钩提示」区域（窗口可被遮挡，但不要最小化）")
+        tip = QLabel("ヒント：下の画面上で左ドラッグして「ウキ / 水しぶき / ヒット表示」の領域を囲みます（他の裏に隠してOK、最小化不可）")
         tip.setStyleSheet("color: #aab; font-size: 12px;")
         left_col.addWidget(tip)
 
@@ -339,16 +339,16 @@ class AutoFishingWindow(QMainWindow):
         right_col = QVBoxLayout()
         main_layout.addLayout(right_col, stretch=1)
 
-        status_box = QGroupBox("运行状态")
+        status_box = QGroupBox("動作状態")
         status_layout = QFormLayout(status_box)
         self.state_label = QLabel(self.state.value)
         self.state_label.setStyleSheet("font-weight: bold; font-size: 15px; color: #5ce0a8;")
-        self.stats_label = QLabel("收杆: 0 次 | 超时: 0 次")
-        status_layout.addRow("当前状态:", self.state_label)
-        status_layout.addRow("统计:", self.stats_label)
+        self.stats_label = QLabel("巻き上げ: 0 回 | タイムアウト: 0 回")
+        status_layout.addRow("現在の状態:", self.state_label)
+        status_layout.addRow("統計:", self.stats_label)
         right_col.addWidget(status_box)
 
-        detect_box = QGroupBox("检测参数")
+        detect_box = QGroupBox("検知パラメータ")
         detect_form = QFormLayout(detect_box)
 
         self.threshold_spin = QDoubleSpinBox()
@@ -356,30 +356,30 @@ class AutoFishingWindow(QMainWindow):
         self.threshold_spin.setSingleStep(1.0)
         self.threshold_spin.setValue(self.cfg.threshold)
         self.threshold_spin.valueChanged.connect(self._sync_config)
-        detect_form.addRow("触发阈值:", self.threshold_spin)
+        detect_form.addRow("しきい値:", self.threshold_spin)
 
         self.confirm_spin = QSpinBox()
         self.confirm_spin.setRange(1, 10)
         self.confirm_spin.setValue(self.cfg.confirm_frames)
         self.confirm_spin.valueChanged.connect(self._sync_config)
-        detect_form.addRow("连续确认帧:", self.confirm_spin)
+        detect_form.addRow("連続確認フレーム:", self.confirm_spin)
 
         self.fps_spin = QSpinBox()
         self.fps_spin.setRange(2, 30)
         self.fps_spin.setValue(self.cfg.capture_fps)
         self.fps_spin.valueChanged.connect(self._sync_config)
-        detect_form.addRow("检测帧率(FPS):", self.fps_spin)
+        detect_form.addRow("検知 FPS:", self.fps_spin)
 
-        self.dry_run_chk = QCheckBox("仅检测不收杆（调参模式）")
+        self.dry_run_chk = QCheckBox("検出のみ（巻き上げなし・調整モード）")
         self.dry_run_chk.setChecked(True)
         detect_form.addRow("", self.dry_run_chk)
 
-        self.reset_base_btn = QPushButton("重置水面基准")
+        self.reset_base_btn = QPushButton("水面ベースラインをリセット")
         self.reset_base_btn.clicked.connect(self._reset_baseline)
         detect_form.addRow("", self.reset_base_btn)
         right_col.addWidget(detect_box)
 
-        timing_box = QGroupBox("OSC 与节奏")
+        timing_box = QGroupBox("OSC とタイミング")
         timing_form = QFormLayout(timing_box)
 
         self.hold_spin = QDoubleSpinBox()
@@ -388,7 +388,7 @@ class AutoFishingWindow(QMainWindow):
         self.hold_spin.setSuffix(" s")
         self.hold_spin.setValue(self.cfg.hold_sec)
         self.hold_spin.valueChanged.connect(self._sync_config)
-        timing_form.addRow("UseRight 按住:", self.hold_spin)
+        timing_form.addRow("UseRight 押し時間:", self.hold_spin)
 
         self.settle_spin = QDoubleSpinBox()
         self.settle_spin.setRange(0.5, 10.0)
@@ -396,7 +396,7 @@ class AutoFishingWindow(QMainWindow):
         self.settle_spin.setSuffix(" s")
         self.settle_spin.setValue(self.cfg.settle_sec)
         self.settle_spin.valueChanged.connect(self._sync_config)
-        timing_form.addRow("抛竿稳定期:", self.settle_spin)
+        timing_form.addRow("キャスト後安定待ち:", self.settle_spin)
 
         self.cooldown_spin = QDoubleSpinBox()
         self.cooldown_spin.setRange(0.5, 15.0)
@@ -404,7 +404,7 @@ class AutoFishingWindow(QMainWindow):
         self.cooldown_spin.setSuffix(" s")
         self.cooldown_spin.setValue(self.cfg.cooldown_sec)
         self.cooldown_spin.valueChanged.connect(self._sync_config)
-        timing_form.addRow("收杆冷却:", self.cooldown_spin)
+        timing_form.addRow("巻き上げ後待機:", self.cooldown_spin)
 
         self.timeout_spin = QDoubleSpinBox()
         self.timeout_spin.setRange(5.0, 180.0)
@@ -412,28 +412,28 @@ class AutoFishingWindow(QMainWindow):
         self.timeout_spin.setSuffix(" s")
         self.timeout_spin.setValue(self.cfg.timeout_sec)
         self.timeout_spin.valueChanged.connect(self._sync_config)
-        timing_form.addRow("等待超时重抛:", self.timeout_spin)
+        timing_form.addRow("タイムアウト再キャスト:", self.timeout_spin)
 
         right_col.addWidget(timing_box)
 
-        self.auto_cast_chk = QCheckBox("启动时先自动抛竿一次")
+        self.auto_cast_chk = QCheckBox("開始時に自動で1回キャストする")
         self.auto_cast_chk.setChecked(True)
         right_col.addWidget(self.auto_cast_chk)
 
-        self.toggle_btn = QPushButton("开始自动钓鱼")
+        self.toggle_btn = QPushButton("自動釣りを開始")
         self.toggle_btn.setMinimumHeight(42)
         self.toggle_btn.setStyleSheet("font-weight: bold; font-size: 14px;")
         self.toggle_btn.clicked.connect(self._toggle_running)
         right_col.addWidget(self.toggle_btn)
 
-        self.test_osc_btn = QPushButton("手动发一次 UseRight")
+        self.test_osc_btn = QPushButton("UseRight を手動送信")
         self.test_osc_btn.clicked.connect(self._manual_use_right)
         right_col.addWidget(self.test_osc_btn)
 
         right_col.addStretch(1)
 
-        self._log(f"OSC 目标: {self.cfg.osc_host}:{self.cfg.osc_port} /input/{self.cfg.osc_action}")
-        self._log("默认勾选了「仅检测不收杆」：先框选浮漂观察一次上钩峰值，把阈值调到峰值以下，再取消勾选开始挂机。")
+        self._log(f"OSC 送信先: {self.cfg.osc_host}:{self.cfg.osc_port} /input/{self.cfg.osc_action}")
+        self._log("既定で「検出のみ」が有効です。まずウキを囲んでヒット時のピーク値を確認し、しきい値を合わせてからチェックを外してください。")
 
     def _log(self, msg: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -456,10 +456,10 @@ class AutoFishingWindow(QMainWindow):
             self.selected_hwnd = self.windows[select_idx].hwnd
             self._black_frame_warned = False
             self._last_error = None
-            self._log(f"已选中窗口: {self.windows[select_idx].label()}")
+            self._log(f"ウィンドウを選択しました: {self.windows[select_idx].label()}")
         else:
             self.selected_hwnd = 0
-            self.preview.set_placeholder("未找到可用窗口，请确认 VRChat 已启动后点「刷新窗口」")
+            self.preview.set_placeholder("利用可能なウィンドウがありません。VRChat 起動後に「ウィンドウ更新」を押してください")
 
     def _on_window_selected(self, idx: int) -> None:
         if 0 <= idx < len(self.windows):
@@ -474,7 +474,7 @@ class AutoFishingWindow(QMainWindow):
         self.detector.reset()
         self.chart.clear()
         save_config(self.cfg)
-        self._log(f"已更新 ROI: x={roi_norm[0]:.2f}, y={roi_norm[1]:.2f}, w={roi_norm[2]:.2f}, h={roi_norm[3]:.2f}")
+        self._log(f"ROI を更新しました: x={roi_norm[0]:.2f}, y={roi_norm[1]:.2f}, w={roi_norm[2]:.2f}, h={roi_norm[3]:.2f}")
 
     def _sync_config(self) -> None:
         self.cfg.threshold = self.threshold_spin.value()
@@ -497,11 +497,11 @@ class AutoFishingWindow(QMainWindow):
     def _reset_baseline(self) -> None:
         self.detector.reset()
         self.chart.clear()
-        self._log("已重置水面基准。")
+        self._log("水面ベースラインをリセットしました。")
 
     def _manual_use_right(self) -> None:
         self._send_use_right()
-        self._log(f"已手动发送 /input/{self.cfg.osc_action} (按住 {self.cfg.hold_sec:.2f}s)")
+        self._log(f"/input/{self.cfg.osc_action} を手動送信しました (押し時間 {self.cfg.hold_sec:.2f}s)")
 
     def _send_use_right(self) -> None:
         self.osc.tap_button(self.cfg.osc_action, hold_sec=self.cfg.hold_sec)
@@ -522,29 +522,29 @@ class AutoFishingWindow(QMainWindow):
             self.running = False
             self.osc.reset_all()
             self._set_state(FishingState.IDLE)
-            self.toggle_btn.setText("开始自动钓鱼")
-            self._log("已停止。")
+            self.toggle_btn.setText("自動釣りを開始")
+            self._log("停止しました。")
             return
 
         if not self.selected_hwnd:
-            self._log("请先选择 VRChat 窗口。")
+            self._log("先に VRChat ウィンドウを選択してください。")
             return
 
         self.running = True
         self.detector.reset()
-        self.toggle_btn.setText("停止自动钓鱼")
+        self.toggle_btn.setText("自動釣りを停止")
         if self.dry_run_chk.isChecked():
             self._set_state(FishingState.WAITING_BITE)
-            self._log("已启动【仅检测不收杆】模式，正在监控 ROI 波动。")
+            self._log("【検出のみ】モードを開始しました。ROI 変動を監視しています。")
         elif self.auto_cast_chk.isChecked():
             self._set_state(FishingState.CASTING)
-            self._log("已启动自动钓鱼：准备抛竿。")
+            self._log("自動釣りを開始しました：キャスト準備中。")
         else:
             self._set_state(FishingState.WAITING_BITE)
-            self._log("已启动自动钓鱼：直接等待当前鱼钩咬钩。")
+            self._log("自動釣りを開始しました：現在のアタリを待機します。")
 
     def _update_stats(self) -> None:
-        self.stats_label.setText(f"收杆: {self.catch_count} 次 | 超时: {self.timeout_count} 次")
+        self.stats_label.setText(f"巻き上げ: {self.catch_count} 回 | タイムアウト: {self.timeout_count} 回")
 
     def _tick(self) -> None:
         if not self.selected_hwnd:
@@ -554,14 +554,14 @@ class AutoFishingWindow(QMainWindow):
         if err is not None or frame is None:
             if err != self._last_error:
                 self._last_error = err
-                self.preview.set_placeholder(err or "截图失败")
-                self._log(err or "截图失败")
+                self.preview.set_placeholder(err or "キャプチャ失敗")
+                self._log(err or "キャプチャ失敗")
             return
 
         self._last_error = None
         if not self._black_frame_warned and is_frame_mostly_black(frame):
             self._black_frame_warned = True
-            self._log("警告：捕获到全黑画面。若 VRChat 使用独占全屏，请改为无边框窗口模式；或告诉我切换为 windows-capture 捕获后端。")
+            self._log("警告：真っ黒な画面を取得しました。VRChat が排他フルスクリーンの場合はボーダレスウィンドウモードに変更してください。")
 
         roi_norm = self.cfg.get_roi_tuple()
         roi_rgb = crop_roi_normalized(frame, roi_norm)
@@ -580,7 +580,7 @@ class AutoFishingWindow(QMainWindow):
         dry_run = self.dry_run_chk.isChecked()
         if dry_run:
             if sample.triggered:
-                self._log(f"[调参检测] 触发咬钩！波动={sample.score:.1f} (mean={sample.mean_diff:.1f}, p95={sample.p95_diff:.1f})")
+                self._log(f"[調整検出] ヒット検知！変動={sample.score:.1f} (mean={sample.mean_diff:.1f}, p95={sample.p95_diff:.1f})")
                 # Brief cooldown before logging again during the same splash.
                 self.detector.reset()
                 self._set_state(FishingState.SETTLING)
@@ -593,11 +593,11 @@ class AutoFishingWindow(QMainWindow):
             self._send_use_right()
             self.detector.reset()
             self._set_state(FishingState.SETTLING)
-            self._log("已抛竿，等待水面稳定...")
+            self._log("キャストしました。水面の安定を待っています...")
         elif self.state == FishingState.SETTLING:
             if elapsed >= self.cfg.settle_sec:
                 self._set_state(FishingState.WAITING_BITE)
-                self._log("开始监听咬钩...")
+                self._log("アタリの監視を開始します...")
         elif self.state == FishingState.WAITING_BITE:
             if sample.triggered:
                 self._set_state(FishingState.REELING)
@@ -605,14 +605,14 @@ class AutoFishingWindow(QMainWindow):
                 self.catch_count += 1
                 self._update_stats()
                 self.detector.reset()
-                self._log(f"检测到咬钩（波动 {sample.score:.1f}）！已收杆 #{self.catch_count}")
+                self._log(f"ヒット検知（変動 {sample.score:.1f}）！巻き上げました #{self.catch_count}")
                 self._set_state(FishingState.COOLDOWN)
             elif elapsed >= self.cfg.timeout_sec:
                 self._send_use_right()
                 self.timeout_count += 1
                 self._update_stats()
                 self.detector.reset()
-                self._log(f"超过 {self.cfg.timeout_sec:.0f}s 未检测到咬钩，已尝试收杆并准备重抛。")
+                self._log(f"{self.cfg.timeout_sec:.0f}s 以上アタリがなかったため、巻き上げて再キャストします。")
                 self._set_state(FishingState.COOLDOWN)
         elif self.state == FishingState.COOLDOWN:
             if elapsed >= self.cfg.cooldown_sec:

@@ -147,7 +147,7 @@ class PanelClicker:
         if sys.platform != "win32":
             raise RuntimeError("Tab + mouse clicking is only supported on Windows.")
         if not hwnd or not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
-            raise RuntimeError("VRChat 窗口无效或已最小化，无法点击面板。")
+            raise RuntimeError("VRChat ウィンドウが無効または最小化されているため、パネルをクリックできません。")
 
         user32 = ctypes.windll.user32
         prev_fg = win32gui.GetForegroundWindow()

@@ -64,7 +64,7 @@ class DynamicPreviewWidget(QWidget):
         self.setMinimumSize(640, 380)
         self._image: QImage | None = None
         self._draw_rect = QRect()
-        self._placeholder = "尚未捕获画面：请选择 VRChat 窗口（不要最小化）"
+        self._placeholder = "画面未取得：VRChat ウィンドウを選択してください（最小化不可）"
         self._mode = "cooking"  # "cooking" | "errands"
         self._cook_det = CookingDetection()
         self._err_det = ErrandsDetection()
@@ -176,7 +176,7 @@ class DynamicPreviewWidget(QWidget):
                 rect = self._to_rect(box)
                 p.setPen(QPen(color, 2))
                 p.drawRect(rect)
-                p.drawText(rect.x() + 2, rect.y() - 4, f"O{i} {'占' if occupied else '空'}")
+                p.drawText(rect.x() + 2, rect.y() - 4, f"O{i} {'済' if occupied else '空'}")
             for btn in e.order_buttons:
                 pt = self._to_px(btn.click_x, btn.click_y)
                 p.setPen(QPen(QColor(255, 215, 70), 2))
@@ -194,7 +194,7 @@ class AutoCookingWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("VRChat ぽこぽこファーム 自动料理 & 15分钟订货")
+        self.setWindowTitle("VRChat ぽこぽこファーム 自動料理 & 15分定期発注")
         self.resize(1160, 740)
 
         self.cfg: CookingConfig = load_cooking_config()
@@ -213,6 +213,7 @@ class AutoCookingWindow(QMainWindow):
         self.last_action_at = 0.0
         self.next_errands_at = time.monotonic() + self.cfg.errands_interval_min * 60.0
         self.tab_cycle_idx = 0
+        self._dispatched: list[tuple[str, int]] = []
         self.last_error: str | None = None
         self.last_cook_det = CookingDetection()
         self.last_err_det = ErrandsDetection()
@@ -246,16 +247,16 @@ class AutoCookingWindow(QMainWindow):
 
         # Top global bar
         top = QHBoxLayout()
-        top.addWidget(QLabel("目标窗口:"))
+        top.addWidget(QLabel("対象ウィンドウ:"))
         self.win_combo = QComboBox()
         self.win_combo.currentIndexChanged.connect(self._on_window_selected)
         top.addWidget(self.win_combo, stretch=1)
 
-        refresh_btn = QPushButton("刷新窗口")
+        refresh_btn = QPushButton("ウィンドウ更新")
         refresh_btn.clicked.connect(self._refresh_windows)
         top.addWidget(refresh_btn)
 
-        self.restore_focus_chk = QCheckBox("点击后自动切回原窗口和鼠标位置")
+        self.restore_focus_chk = QCheckBox("クリック後に元のウィンドウとカーソル位置へ戻す")
         self.restore_focus_chk.setChecked(True)
         top.addWidget(self.restore_focus_chk)
         outer.addLayout(top)
@@ -271,11 +272,11 @@ class AutoCookingWindow(QMainWindow):
         left_col.addWidget(self.preview, stretch=1)
 
         action_bar = QHBoxLayout()
-        self.test_btn = QPushButton("测试点击当前检测到的按钮")
+        self.test_btn = QPushButton("検出中のボタンをテストクリック")
         self.test_btn.clicked.connect(self._test_click_first_detected)
         action_bar.addWidget(self.test_btn)
 
-        self.detect_summary_label = QLabel("未检测到面板")
+        self.detect_summary_label = QLabel("パネル未検出")
         self.detect_summary_label.setStyleSheet("color: #aab;")
         action_bar.addWidget(self.detect_summary_label, stretch=1)
         left_col.addLayout(action_bar)
@@ -284,26 +285,26 @@ class AutoCookingWindow(QMainWindow):
         self.tabs.currentChanged.connect(lambda i: self.preview.set_mode("cooking" if i == 0 else "errands"))
         mid.addWidget(self.tabs, stretch=2)
 
-        self.tabs.addTab(self._build_cooking_tab(), "自动料理")
-        self.tabs.addTab(self._build_errands_tab(), "15分钟订货")
+        self.tabs.addTab(self._build_cooking_tab(), "自動料理")
+        self.tabs.addTab(self._build_errands_tab(), "15分定期発注")
 
         # Bottom run bar + log
         run_bar = QHBoxLayout()
-        self.toggle_btn = QPushButton("开始自动料理")
+        self.toggle_btn = QPushButton("自動料理を開始")
         self.toggle_btn.setMinimumHeight(40)
         self.toggle_btn.setStyleSheet("font-weight: bold; font-size: 14px;")
         self.toggle_btn.clicked.connect(self._toggle_running)
         run_bar.addWidget(self.toggle_btn)
 
-        self.errands_now_btn = QPushButton("立即执行一次订货")
+        self.errands_now_btn = QPushButton("今すぐ発注を実行")
         self.errands_now_btn.clicked.connect(self._trigger_errands_now)
         run_bar.addWidget(self.errands_now_btn)
 
-        self.status_label = QLabel("待机")
+        self.status_label = QLabel("待機")
         self.status_label.setStyleSheet("font-weight: bold; color: #5ce0a8; padding-left: 8px;")
         run_bar.addWidget(self.status_label, stretch=1)
 
-        self.stats_label = QLabel("Take: 0 | Cook: 0 | Order: 0 | 下次订货: 15:00")
+        self.stats_label = QLabel("Take: 0 | Cook: 0 | Order: 0 | 次回発注: 15:00")
         run_bar.addWidget(self.stats_label)
         outer.addLayout(run_bar)
 
@@ -312,14 +313,14 @@ class AutoCookingWindow(QMainWindow):
         self.log_box.setMaximumHeight(120)
         outer.addWidget(self.log_box)
 
-        self._log("动态识别 + 瞬时 Tab 左键：无需固定框、无需校准！平时全后台监控，仅点击瞬间切到 VRChat 点完立刻切回。")
-        self._log("提示：勾选厨具标签和对应的 1/2/3 料理行后，直接点「开始自动料理」即可。")
+        self._log("動的認識＋瞬間 Tab 左クリック：固定枠・視点調整不要。普段はバックグラウンド監視し、クリック時のみ VRChat を操作してすぐ戻ります。")
+        self._log("ヒント：調理器具タグと 1/2/3 行にチェックを入れて「自動料理を開始」を押してください。")
 
     def _build_cooking_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
 
-        opts_box = QGroupBox("动作节奏与跨厨具设置")
+        opts_box = QGroupBox("動作間隔・切り替え設定")
         opts = QFormLayout(opts_box)
 
         self.poll_spin = QDoubleSpinBox()
@@ -328,22 +329,22 @@ class AutoCookingWindow(QMainWindow):
         self.poll_spin.setSuffix(" s")
         self.poll_spin.setValue(self.cfg.poll_interval_sec)
         self.poll_spin.valueChanged.connect(self._sync_settings)
-        opts.addRow("扫描间隔:", self.poll_spin)
+        opts.addRow("スキャン間隔:", self.poll_spin)
 
         self.focus_wait_spin = QDoubleSpinBox()
         self.focus_wait_spin.setRange(0.05, 1.50)
         self.focus_wait_spin.setSingleStep(0.04)
         self.focus_wait_spin.setSuffix(" s")
         self.focus_wait_spin.setValue(0.32)
-        opts.addRow("切窗口等待:", self.focus_wait_spin)
+        opts.addRow("フォーカス切替待ち:", self.focus_wait_spin)
 
-        self.tab_scan_chk = QCheckBox("当前页没有可收获/可制作按钮时，自动轮换下面勾选的厨具标签")
+        self.tab_scan_chk = QCheckBox("現在のページに操作対象がないとき、チェックしたタブを自動巡回する")
         self.tab_scan_chk.setChecked(self.cfg.enable_tab_scan)
         self.tab_scan_chk.toggled.connect(self._sync_settings)
         opts.addRow("", self.tab_scan_chk)
         layout.addWidget(opts_box)
 
-        tabs_box = QGroupBox("厨具标签与要制作的料理行（1 / 2 / 3，每项默认点 1 次）")
+        tabs_box = QGroupBox("調理器具タグと作成する料理行（1 / 2 / 3、各1回ずつ）")
         grid = QGridLayout(tabs_box)
         enabled_map = {t.name: t.enabled for t in self.cfg.appliance_tabs}
         for row_i, name in enumerate(APPLIANCE_NAMES):
@@ -363,7 +364,7 @@ class AutoCookingWindow(QMainWindow):
                 grid.addWidget(rchk, row_i, slot_num)
         layout.addWidget(tabs_box)
 
-        note = QLabel("工作顺序：\n1. 有绿色 TAKE 卡片 → 批量点完收获并校验\n2. 制作中数量 >= 已勾选料理总数 → 仅后台静默监控，不切窗不切标签\n3. 未满时按当前标签勾选的 1/2/3 顺序点亮绿可做料理；无可做项再轮换标签")
+        note = QLabel("動作順序：\n1. 緑色の TAKE カードがある → 一括回収して検証\n2. 調理中数 >= チェックした料理合計数 → 静黙待機（ウィンドウ／タブ切替なし）\n3. 未満なら現在タブで未投入の 1/2/3 料理を1回ずつ作成し、なければ次のタブへ巡回")
         note.setWordWrap(True)
         note.setStyleSheet("color: #aab; font-size: 12px;")
         layout.addWidget(note)
@@ -374,10 +375,10 @@ class AutoCookingWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
 
-        e_box = QGroupBox("15 分钟自动订货调度")
+        e_box = QGroupBox("15分定期発注スケジュール")
         ef = QFormLayout(e_box)
 
-        self.enable_errands_chk = QCheckBox("启用定期自动订货（Errands）")
+        self.enable_errands_chk = QCheckBox("定期自動発注（Errands）を有効にする")
         self.enable_errands_chk.setChecked(self.cfg.enable_errands)
         self.enable_errands_chk.toggled.connect(self._sync_settings)
         ef.addRow("", self.enable_errands_chk)
@@ -388,27 +389,27 @@ class AutoCookingWindow(QMainWindow):
         self.errands_interval_spin.setSuffix(" min")
         self.errands_interval_spin.setValue(self.cfg.errands_interval_min)
         self.errands_interval_spin.valueChanged.connect(self._sync_settings)
-        ef.addRow("订货间隔:", self.errands_interval_spin)
+        ef.addRow("発注間隔:", self.errands_interval_spin)
 
         self.walk_to_combo = QComboBox()
         self.walk_back_combo = QComboBox()
-        reload_btn = QPushButton("刷新 macro_app 预设列表")
+        reload_btn = QPushButton("macro_app プリセット一覧を更新")
         reload_btn.clicked.connect(self._refresh_macro_combos)
-        ef.addRow("前往订货面板宏:", self.walk_to_combo)
-        ef.addRow("返回料理面板宏:", self.walk_back_combo)
+        ef.addRow("発注パネルへ移動マクロ:", self.walk_to_combo)
+        ef.addRow("料理パネルへ戻るマクロ:", self.walk_back_combo)
         ef.addRow("", reload_btn)
         layout.addWidget(e_box)
 
-        rules_box = QGroupBox("收藏材料订货配额（面板前 5 行）")
+        rules_box = QGroupBox("お気に入り材料の発注数（上部5行）")
         rl = QVBoxLayout(rules_box)
         self.errands_table = QTableWidget(0, 4)
-        self.errands_table.setHorizontalHeaderLabels(["启用", "面板行", "材料名", "每轮下单数"])
+        self.errands_table.setHorizontalHeaderLabels(["有効", "行", "材料名", "1回の発注数"])
         eh = self.errands_table.horizontalHeader()
         if eh is not None:
             eh.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         rl.addWidget(self.errands_table, stretch=1)
 
-        save_btn = QPushButton("应用表格修改并保存")
+        save_btn = QPushButton("表の変更を適用して保存")
         save_btn.clicked.connect(self._apply_errands_table)
         rl.addWidget(save_btn)
         layout.addWidget(rules_box, stretch=1)
@@ -434,6 +435,15 @@ class AutoCookingWindow(QMainWindow):
             return [1]
         return [n for n in (1, 2, 3) if row_map[n].isChecked()]
 
+    def _pending_rows_for_tab(self, tab_name: str) -> list[int]:
+        dispatched_set = set(self._dispatched)
+        return [r for r in self._selected_rows_for_tab(tab_name) if (tab_name, r) not in dispatched_set]
+
+    def _trim_dispatched(self, active_cooking_count: int) -> None:
+        # Remove oldest dispatched entries whenever fewer dishes are actively cooking.
+        while len(self._dispatched) > max(0, active_cooking_count):
+            self._dispatched.pop(0)
+
     def _sync_settings(self) -> None:
         self.cfg.poll_interval_sec = self.poll_spin.value()
         self.cfg.enable_tab_scan = self.tab_scan_chk.isChecked()
@@ -446,7 +456,7 @@ class AutoCookingWindow(QMainWindow):
         for combo in (self.walk_to_combo, self.walk_back_combo):
             prev = combo.currentText()
             combo.clear()
-            combo.addItem("（不使用走位宏，当前就在该面板）", -1)
+            combo.addItem("（移動マクロなし／現在このパネルの前）", -1)
             for idx, preset in enumerate(self.presets):
                 combo.addItem(preset.name, idx)
             p_idx = combo.findText(prev)
@@ -478,7 +488,7 @@ class AutoCookingWindow(QMainWindow):
                 except ValueError:
                     pass
         save_cooking_config(self.cfg)
-        self._log("已保存订货配额设置。")
+        self._log("発注設定を保存しました。")
 
     def _make_clicker(self) -> PanelClicker:
         return PanelClicker(
@@ -508,7 +518,7 @@ class AutoCookingWindow(QMainWindow):
         self.win_combo.blockSignals(False)
         if self.windows:
             self.selected_hwnd = self.windows[0].hwnd
-            self._log(f"已选中窗口: {self.windows[0].label()}")
+            self._log(f"ウィンドウを選択しました: {self.windows[0].label()}")
         else:
             self.selected_hwnd = 0
 
@@ -529,7 +539,7 @@ class AutoCookingWindow(QMainWindow):
             try:
                 msg = fn() or ""
             except Exception as exc:  # noqa: BLE001
-                msg = f"执行异常: {exc}"
+                msg = f"実行エラー: {exc}"
                 self.logSignal.emit(msg)
             finally:
                 self.osc.reset_all()
@@ -541,18 +551,18 @@ class AutoCookingWindow(QMainWindow):
     def _on_worker_done(self, msg: str) -> None:
         self.busy = False
         self.last_action_at = time.monotonic()
-        if self.running and self.phase == "ordering" and msg in ("订货完成", "订货检查完成", "截图失败"):
+        if self.running and self.phase == "ordering" and msg in ("発注完了", "発注確認完了", "キャプチャ失敗"):
             if not self._start_walk_macro(self.walk_back_combo, "walk_to_cooking"):
                 self.phase = "cooking"
-                self.status_label.setText("运行中（后台监控）")
+                self.status_label.setText("実行中（バックグラウンド監視）")
         elif self.running and self.phase == "cooking":
-            self.status_label.setText("运行中（后台监控）")
+            self.status_label.setText("実行中（バックグラウンド監視）")
         elif not self.running:
-            self.status_label.setText("待机")
+            self.status_label.setText("待機")
 
     def _test_click_first_detected(self) -> None:
         if not self.selected_hwnd:
-            self._log("请先选择 VRChat 窗口。")
+            self._log("先に VRChat ウィンドウを選択してください。")
             return
         d = self.last_cook_det
         target: DetectedTarget | None = None
@@ -561,18 +571,18 @@ class AutoCookingWindow(QMainWindow):
         elif d.cook_buttons:
             target = d.cook_buttons[0]
         if target is None:
-            self._log("当前画面没有检测到绿色 TAKE 或亮绿色 COOK 按钮。")
+            self._log("現在の画面に緑色の TAKE / COOK ボタンが見つかりません。")
             return
 
         def _job() -> str:
             clicker = self._make_clicker()
             clicker.click_point(self.selected_hwnd, target.click_x, target.click_y)
             self.logSignal.emit(
-                f"已测试点击 {target.label} ({target.click_x:.3f}, {target.click_y:.3f}) | {clicker.last_diag}"
+                f"テストクリック完了 {target.label} ({target.click_x:.3f}, {target.click_y:.3f}) | {clicker.last_diag}"
             )
             return "test_ok"
 
-        self._run_in_worker(f"测试点击 {target.label}...", _job)
+        self._run_in_worker(f"テストクリック中: {target.label}...", _job)
 
     def _toggle_running(self) -> None:
         if self.running:
@@ -582,30 +592,32 @@ class AutoCookingWindow(QMainWindow):
                 self.runner.stop()
             self.osc.reset_all()
             self.phase = "cooking"
-            self.toggle_btn.setText("开始自动料理")
-            self.status_label.setText("已停止")
-            self._log("已停止自动料理。")
+            self._dispatched.clear()
+            self.toggle_btn.setText("自動料理を開始")
+            self.status_label.setText("停止しました")
+            self._log("自動料理を停止しました。")
             return
         if not self.selected_hwnd:
-            self._log("请先选择 VRChat 窗口。")
+            self._log("先に VRChat ウィンドウを選択してください。")
             return
         self.running = True
         self.stop_event.clear()
         self.phase = "cooking"
+        self._dispatched.clear()
         self.next_errands_at = time.monotonic() + self.cfg.errands_interval_min * 60.0
-        self.toggle_btn.setText("停止自动料理")
-        self.status_label.setText("运行中（后台监控）")
-        self._log("已启动自动料理监控。")
+        self.toggle_btn.setText("自動料理を停止")
+        self.status_label.setText("実行中（バックグラウンド監視）")
+        self._log("自動料理の監視を開始しました。")
 
     def _trigger_errands_now(self) -> None:
         if not self.selected_hwnd:
-            self._log("请先选择 VRChat 窗口。")
+            self._log("先に VRChat ウィンドウを選択してください。")
             return
         self.next_errands_at = time.monotonic()
         if not self.running:
-            self._run_in_worker("执行一轮订货...", self._execute_errands_job)
+            self._run_in_worker("発注を1回実行中...", self._execute_errands_job)
         else:
-            self._log("已安排立即执行一轮订货。")
+            self._log("発注サイクルを即時実行予約しました。")
 
     def _start_walk_macro(self, combo: QComboBox, target_phase: str) -> bool:
         idx = combo.currentData()
@@ -620,36 +632,36 @@ class AutoCookingWindow(QMainWindow):
             on_finished=lambda r: self.macroDoneSignal.emit(r),
         )
         self.runner.start(preset, start_delay_sec=0.2)
-        self._log(f"执行 OSC 走位宏：{preset.name}")
+        self._log(f"OSC 移動マクロを実行: {preset.name}")
         return True
 
     def _on_walk_done(self, reason: str) -> None:
         if not self.running:
             return
-        self._log(f"走位宏结束：{reason}")
+        self._log(f"移動マクロ完了: {reason}")
         if self.phase == "walk_to_errands":
             self.phase = "ordering"
         elif self.phase == "walk_to_cooking":
             self.phase = "cooking"
-            self.status_label.setText("运行中（后台监控）")
+            self.status_label.setText("実行中（バックグラウンド監視）")
 
     def _update_stats(self) -> None:
         remain = max(0, int(self.next_errands_at - time.monotonic()))
         mm, ss = divmod(remain, 60)
-        self.stats_label.setText(f"Take: {self.take_count} | Cook: {self.cook_count} | Order: {self.order_count} | 下次订货: {mm:02d}:{ss:02d}")
+        self.stats_label.setText(f"Take: {self.take_count} | Cook: {self.cook_count} | Order: {self.order_count} | 次回発注: {mm:02d}:{ss:02d}")
 
     def _execute_errands_job(self) -> str:
         frame = self._capture_latest()
         if frame is None:
-            return "截图失败"
+            return "キャプチャ失敗"
         det = detect_errands_panel(frame)
         if det.panel is None:
-            self.logSignal.emit("未在当前画面检测到 Errands 订货面板。")
-            return "订货检查完成"
+            self.logSignal.emit("現在の画面に Errands 発注パネルが見つかりません。")
+            return "発注確認完了"
         empty_before = det.empty_count
-        self.logSignal.emit(f"订货检查：当前空槽 {empty_before}/{len(det.slots)}")
+        self.logSignal.emit(f"発注確認: 空き枠 {empty_before}/{len(det.slots)}")
         if empty_before <= 0:
-            return "订货检查完成"
+            return "発注確認完了"
 
         points: list[tuple[float, float]] = []
         remaining = empty_before
@@ -661,12 +673,12 @@ class AutoCookingWindow(QMainWindow):
                 qty = min(remaining, rule.max_orders_per_cycle)
                 points.extend([(btn.click_x, btn.click_y)] * qty)
                 remaining -= qty
-                self.logSignal.emit(f"准备订货：{rule.item_name} x{qty}")
+                self.logSignal.emit(f"発注予定: {rule.item_name} x{qty}")
 
         if points:
             self._make_clicker().click_points(self.selected_hwnd, points, gap_sec=self.cfg.click_gap_sec)
             if self.stop_event.wait(0.45):
-                return "订货完成"
+                return "発注完了"
             after = self._capture_latest()
             if after is not None:
                 ad = detect_errands_panel(after)
@@ -674,16 +686,16 @@ class AutoCookingWindow(QMainWindow):
                     delta = max(0, empty_before - ad.empty_count)
                     self.order_count += delta
                     self.statsSignal.emit()
-                    self.logSignal.emit(f"订货结果校验：实际新增订单 {delta}/{len(points)} 个")
-        return "订货完成"
+                    self.logSignal.emit(f"発注検証: 実際に増えた注文数 {delta}/{len(points)}")
+        return "発注完了"
 
     def _execute_cooking_step_job(self) -> str:
         frame = self._capture_latest()
         if frame is None:
-            return "截图失败"
+            return "キャプチャ失敗"
         det = detect_cooking_panel(frame)
         if det.panel is None:
-            self.logSignal.emit("未检测到料理面板，请面向面板。")
+            self.logSignal.emit("料理パネルが見つかりません。パネルの方を向いてください。")
             return "no_panel"
 
         clicker = self._make_clicker()
@@ -694,7 +706,7 @@ class AutoCookingWindow(QMainWindow):
             pts = [(tb.click_x, tb.click_y) for tb in det.take_buttons]
             clicker.click_points(self.selected_hwnd, pts, gap_sec=0.45)
             if self.stop_event.wait(self.cfg.post_take_wait_sec):
-                return "已停止"
+                return "停止しました"
             after = self._capture_latest()
             if after is not None:
                 ad = detect_cooking_panel(after)
@@ -702,24 +714,32 @@ class AutoCookingWindow(QMainWindow):
                     delta = max(0, before_cnt - len(ad.take_buttons))
                     if delta > 0:
                         self.take_count += delta
+                        # Release oldest dispatched slots so finished dishes can be re-cooked.
+                        for _ in range(delta):
+                            if self._dispatched:
+                                self._dispatched.pop(0)
+                        self._trim_dispatched(len(ad.cooking_bars))
                         self.statsSignal.emit()
-                        self.logSignal.emit(f"已确认收获 Take x{delta}（剩余可收 {len(ad.take_buttons)}）")
+                        self.logSignal.emit(f"Take 回収確認 x{delta}（残り {len(ad.take_buttons)}）")
                     else:
-                        self.logSignal.emit(f"警告：点击 Take 后绿色卡片仍在 | {clicker.last_diag}")
+                        self.logSignal.emit(f"警告: Take クリック後も緑カードが残っています | {clicker.last_diag}")
             return "take"
+
+        # Keep dispatched list synced with how many dishes are actually cooking right now.
+        self._trim_dispatched(len(det.cooking_bars))
 
         # 2. If active cooking dishes already satisfy the configured count, stay silent.
         target_count = self._target_dish_count()
         if target_count <= 0 or len(det.cooking_bars) >= target_count:
             return "full"
 
-        # 3. Check configured dish rows (1, 2, 3) for the currently active tab.
+        # 3. Check pending (not yet dispatched this round) rows (1, 2, 3) on the active tab.
         cur_tab_name = det.active_tabs[0].label if det.active_tabs else ""
         if cur_tab_name:
-            allowed_rows = self._selected_rows_for_tab(cur_tab_name)
+            pending_rows = self._pending_rows_for_tab(cur_tab_name)
             enabled_tabs_set = set(self._enabled_tab_names())
-            if cur_tab_name in enabled_tabs_set and allowed_rows:
-                for row_num in allowed_rows:
+            if cur_tab_name in enabled_tabs_set and pending_rows:
+                for row_num in pending_rows:
                     entry = det.cook_row_targets.get(row_num)
                     if entry is None:
                         continue
@@ -729,7 +749,7 @@ class AutoCookingWindow(QMainWindow):
                     before_cook_bars = len(det.cooking_bars)
                     clicker.click_point(self.selected_hwnd, target.click_x, target.click_y)
                     if self.stop_event.wait(self.cfg.post_cook_wait_sec):
-                        return "已停止"
+                        return "停止しました"
                     after = self._capture_latest()
                     if after is not None:
                         ad = detect_cooking_panel(after)
@@ -738,24 +758,31 @@ class AutoCookingWindow(QMainWindow):
                             after_craftable = after_entry[1] if after_entry is not None else craftable
                             if len(ad.cooking_bars) > before_cook_bars or not after_craftable:
                                 self.cook_count += 1
+                                self._dispatched.append((cur_tab_name, row_num))
                                 self.statsSignal.emit()
-                                self.logSignal.emit(f"已确认开始制作 {cur_tab_name} 第 {row_num} 个料理（进行中 {len(ad.cooking_bars)}）| {clicker.last_diag}")
+                                queued = ", ".join(f"{t}#{r}" for t, r in self._dispatched)
+                                self.logSignal.emit(
+                                    f"調理開始を確認: {cur_tab_name} {row_num}行目（投入済み: {queued}）| {clicker.last_diag}"
+                                )
                             else:
-                                self.logSignal.emit(f"警告：点击 {cur_tab_name} 第 {row_num} 个料理后无变化 | {clicker.last_diag}")
+                                self.logSignal.emit(f"警告: {cur_tab_name} {row_num}行目をクリック後も変化がありません | {clicker.last_diag}")
                     return "cook"
 
-        # 3. Rotate through enabled appliance tabs when nothing is actionable on the current page.
+        # 4. Rotate only to enabled tabs that still have pending (un-dispatched) dishes.
         enabled_tabs = self._enabled_tab_names()
         if self.cfg.enable_tab_scan and enabled_tabs:
-            target_name = enabled_tabs[self.tab_cycle_idx % len(enabled_tabs)]
-            self.tab_cycle_idx = (self.tab_cycle_idx + 1) % len(enabled_tabs)
             cur_names = {t.label for t in det.active_tabs}
+            pending_tabs = [name for name in enabled_tabs if self._pending_rows_for_tab(name)]
+            if not pending_tabs:
+                return "full"
+            target_name = pending_tabs[self.tab_cycle_idx % len(pending_tabs)]
+            self.tab_cycle_idx = (self.tab_cycle_idx + 1) % len(pending_tabs)
             if target_name not in cur_names and target_name in det.tab_targets:
                 tt = det.tab_targets[target_name]
                 clicker.click_point(self.selected_hwnd, tt.click_x, tt.click_y)
                 if self.stop_event.wait(self.cfg.tab_switch_wait_sec):
-                    return "已停止"
-                self.logSignal.emit(f"轮换厨具标签 -> {target_name}")
+                    return "停止しました"
+                self.logSignal.emit(f"調理器具タブを切替 -> {target_name}")
                 return "tab"
         return "idle"
 
@@ -766,7 +793,7 @@ class AutoCookingWindow(QMainWindow):
         if err or frame is None:
             if err != self.last_error:
                 self.last_error = err
-                self.preview.set_placeholder(err or "截图失败")
+                self.preview.set_placeholder(err or "キャプチャ失敗")
             return
         self.last_error = None
 
@@ -784,18 +811,18 @@ class AutoCookingWindow(QMainWindow):
         target_count = self._target_dish_count()
         if self.tabs.currentIndex() == 0:
             if d.panel is None:
-                self.detect_summary_label.setText("未检测到料理面板")
+                self.detect_summary_label.setText("料理パネル未検出")
             else:
                 tabs_str = ",".join(t.label for t in d.active_tabs) or "-"
                 self.detect_summary_label.setText(
-                    f"当前标签: {tabs_str} | 可收TAKE: {len(d.take_buttons)} | 制作中: {len(d.cooking_bars)}/{target_count} | 可点COOK: {len(d.cook_buttons)}"
+                    f"現在のタブ: {tabs_str} | 回収TAKE: {len(d.take_buttons)} | 調理中: {len(d.cooking_bars)}/{target_count} | 作成可COOK: {len(d.cook_buttons)}"
                 )
         else:
             e = self.last_err_det
             if e.panel is None:
-                self.detect_summary_label.setText("未检测到 Errands 订货面板")
+                self.detect_summary_label.setText("Errands 発注パネル未検出")
             else:
-                self.detect_summary_label.setText(f"空订单槽: {e.empty_count}/{len(e.slots)}")
+                self.detect_summary_label.setText(f"空き注文枠: {e.empty_count}/{len(e.slots)}")
 
         if not self.running or self.busy:
             return
@@ -805,11 +832,11 @@ class AutoCookingWindow(QMainWindow):
         now = time.monotonic()
         if self.phase == "ordering":
             self.next_errands_at = now + self.cfg.errands_interval_min * 60.0
-            self._run_in_worker("执行订货...", self._execute_errands_job)
+            self._run_in_worker("発注を実行中...", self._execute_errands_job)
             return
 
         if self.cfg.enable_errands and now >= self.next_errands_at:
-            self.status_label.setText("执行订货周期...")
+            self.status_label.setText("発注サイクルを実行中...")
             if self._start_walk_macro(self.walk_to_combo, "walk_to_errands"):
                 return
             self.phase = "ordering"
@@ -822,12 +849,12 @@ class AutoCookingWindow(QMainWindow):
         if d.panel is not None and not d.take_buttons and (target_count <= 0 or len(d.cooking_bars) >= target_count):
             self.last_action_at = now
             if target_count > 0:
-                self.status_label.setText(f"制作已满 ({len(d.cooking_bars)}/{target_count})，静默监控中")
+                self.status_label.setText(f"満枠調理中 ({len(d.cooking_bars)}/{target_count})、静黙監視中")
             else:
-                self.status_label.setText("未勾选要制作的料理行，静默监控中")
+                self.status_label.setText("作成する料理行が未選択です（静黙監視中）")
             return
 
-        self._run_in_worker("点击操作中...", self._execute_cooking_step_job)
+        self._run_in_worker("クリック操作中...", self._execute_cooking_step_job)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.running = False

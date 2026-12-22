@@ -151,28 +151,28 @@ def create_builtin_presets() -> list[MacroPreset]:
     """Provide safe starter templates users can tune in-place for their own layout."""
     return [
         MacroPreset(
-            name="种田定点三格扫描（示例）",
+            name="定点3マス農業スキャン（例）",
             loop_interval_sec=5.0,
             loop_count=0,
             steps=[
-                MacroStep("axis", "LookHorizontal", -0.35, 0.25, 1, "转向左侧地块"),
-                MacroStep("wait", "", 0.0, 0.20, 1, "等准星稳定"),
-                MacroStep("button", "UseRight", 1.0, 0.15, 1, "操作左格"),
-                MacroStep("axis", "LookHorizontal", 0.35, 0.25, 1, "回到中间地块"),
+                MacroStep("axis", "LookHorizontal", -0.35, 0.25, 1, "左の畑へ回転"),
+                MacroStep("wait", "", 0.0, 0.20, 1, "照準の安定待ち"),
+                MacroStep("button", "UseRight", 1.0, 0.15, 1, "左マスを操作"),
+                MacroStep("axis", "LookHorizontal", 0.35, 0.25, 1, "中央の畑へ戻る"),
                 MacroStep("wait", "", 0.0, 0.20, 1, ""),
-                MacroStep("button", "UseRight", 1.0, 0.15, 1, "操作中格"),
-                MacroStep("axis", "LookHorizontal", 0.35, 0.25, 1, "转向右侧地块"),
+                MacroStep("button", "UseRight", 1.0, 0.15, 1, "中央マスを操作"),
+                MacroStep("axis", "LookHorizontal", 0.35, 0.25, 1, "右の畑へ回転"),
                 MacroStep("wait", "", 0.0, 0.20, 1, ""),
-                MacroStep("button", "UseRight", 1.0, 0.15, 1, "操作右格"),
-                MacroStep("axis", "LookHorizontal", -0.35, 0.25, 1, "回到初始朝向"),
+                MacroStep("button", "UseRight", 1.0, 0.15, 1, "右マスを操作"),
+                MacroStep("axis", "LookHorizontal", -0.35, 0.25, 1, "初期方向へ戻る"),
             ],
         ),
         MacroPreset(
-            name="定时定点 UseRight（示例）",
+            name="定点定期 UseRight（例）",
             loop_interval_sec=3.0,
             loop_count=0,
             steps=[
-                MacroStep("button", "UseRight", 1.0, 0.15, 1, "使用/互动当前目标"),
+                MacroStep("button", "UseRight", 1.0, 0.15, 1, "対象を使用／操作"),
             ],
         ),
     ]
@@ -271,7 +271,7 @@ class MacroRunner:
         if self.is_running:
             return
         if not preset.steps:
-            self._emit_finished("动作序列为空")
+            self._emit_finished("シーケンスが空です")
             return
 
         # Snapshot steps so UI edits do not mutate an active run.
@@ -330,50 +330,50 @@ class MacroRunner:
             self._on_finished(reason)
 
     def _run_loop(self, preset: MacroPreset, start_delay_sec: float) -> None:
-        reason = "已完成"
+        reason = "完了"
         client = VRChatOSCClient(self.osc_host, self.osc_port)
         self._client = client
         try:
             if start_delay_sec > 0:
-                self._emit_log(f"等待 {start_delay_sec:.1f}s 后开始执行「{preset.name}」...")
-                self._emit_progress(0, -1, f"启动倒计时 {start_delay_sec:.1f}s")
+                self._emit_log(f"{start_delay_sec:.1f}s 後に「{preset.name}」を実行します...")
+                self._emit_progress(0, -1, f"開始カウントダウン {start_delay_sec:.1f}s")
                 if self._stop_event.wait(start_delay_sec):
-                    reason = "已取消"
+                    reason = "キャンセルされました"
                     return
 
             cycle = 0
             while not self._stop_event.is_set():
                 cycle += 1
                 total = len(preset.steps)
-                self._emit_log(f"开始第 {cycle} 轮（共 {total} 步）")
+                self._emit_log(f"{cycle} 周目を開始（全 {total} ステップ）")
 
                 for idx, step in enumerate(preset.steps):
                     if self._stop_event.is_set():
-                        reason = "已停止"
+                        reason = "停止しました"
                         return
-                    self._emit_progress(cycle, idx, f"第 {cycle} 轮 | 步骤 {idx + 1}/{total}: {step.describe()}")
+                    self._emit_progress(cycle, idx, f"{cycle} 周目 | ステップ {idx + 1}/{total}: {step.describe()}")
                     ok = execute_step(client, step, self._stop_event)
                     if not ok:
-                        reason = "已停止"
+                        reason = "停止しました"
                         return
 
                 if preset.loop_count > 0 and cycle >= preset.loop_count:
-                    reason = f"已完成 {cycle} 轮"
+                    reason = f"{cycle} 周完了"
                     return
 
                 if preset.loop_interval_sec > 0:
-                    self._emit_progress(cycle, -1, f"第 {cycle} 轮完成，等待 {preset.loop_interval_sec:.1f}s...")
+                    self._emit_progress(cycle, -1, f"{cycle} 周目完了、{preset.loop_interval_sec:.1f}s 待機中...")
                     remaining = preset.loop_interval_sec
                     # Sleep in short chunks so UI status countdown stays responsive.
                     while remaining > 0 and not self._stop_event.is_set():
                         chunk = min(0.25, remaining)
                         t0 = time.monotonic()
                         if self._stop_event.wait(chunk):
-                            reason = "已停止"
+                            reason = "停止しました"
                             return
                         remaining -= max(chunk, time.monotonic() - t0)
         except Exception as exc:  # noqa: BLE001
-            reason = f"执行出错: {exc}"
+            reason = f"実行エラー: {exc}"
             self._emit_log(reason)
         finally:
             try:

@@ -84,7 +84,7 @@ class MainLauncherWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("VRChat ぽこぽこファーム 自动化辅助工具")
+        self.setWindowTitle("VRChat ぽこぽこファーム 自動化補助ツール")
         self.setMinimumSize(640, 470)
         self.resize(680, 500)
 
@@ -98,61 +98,61 @@ class MainLauncherWindow(QMainWindow):
         layout.setContentsMargins(20, 18, 20, 16)
         layout.setSpacing(12)
 
-        heading = QLabel("VRChat ぽこぽこファーム 自动化工具箱")
+        heading = QLabel("VRChat ぽこぽこファーム 自動化ツールボックス")
         heading.setStyleSheet("font-size: 19px; font-weight: bold;")
         layout.addWidget(heading)
 
-        subtitle = QLabel("请选择要打开的功能页面（可同时打开多个工具窗口）：")
+        subtitle = QLabel("開きたい機能ページを選択してください（複数ウィンドウを同時に開けます）：")
         subtitle.setStyleSheet("font-size: 12px; color: #aab;")
         layout.addWidget(subtitle)
 
         layout.addWidget(
             ToolCard(
-                title="自动钓鱼",
-                badge="已可用",
+                title="自動釣り",
+                badge="利用可能",
                 badge_color="#5ce0a8",
-                description="后台画面捕获 + ROI 波动检测 + OSC UseRight 自动抛竿收杆，带波形阈值调试和超时重抛。",
-                button_text="打开钓鱼",
+                description="バックグラウンド画面キャプチャ＋ROI 変動検知＋OSC UseRight による自動キャスト・巻き上げ。波形によるしきい値調整とタイムアウト再キャスト対応。",
+                button_text="釣りを起動",
                 on_launch=self._open_fishing,
             )
         )
 
         layout.addWidget(
             ToolCard(
-                title="自动料理 & 15分钟订货",
-                badge="料理可用 / 订货待实测",
+                title="自動料理 & 15分定期発注",
+                badge="料理OK / 発注検証中",
                 badge_color="#f5b951",
-                description="动态识别面板与 Take/Cook 按钮，支持每个厨具勾选 1/2/3 料理行、满灶静默等待，以及 Errands 定期订货调度。",
-                button_text="打开料理",
+                description="パネルと Take/Cook ボタンを動的に認識。調理器具ごとの 1/2/3 料理行選択、満枠時の静黙待機、および Errands 定期発注に対応。",
+                button_text="料理を起動",
                 on_launch=self._open_cooking,
             )
         )
 
         layout.addWidget(
             ToolCard(
-                title="OSC 动作序列器（Macro）",
-                badge="已可用",
+                title="OSC アクションシーケンサー（Macro）",
+                badge="利用可能",
                 badge_color="#5ce0a8",
-                description="可编辑按键/视角/等待循环宏与单步测试，适用于定点种田尝试及录制「料理面板 ⇔ 订货面板」走位宏。",
-                button_text="打开宏工具",
+                description="ボタン／視点／待機ループマクロの編集と単体テスト。定点農業の検証や「料理パネル ⇔ 発注パネル」移動マクロの作成に利用できます。",
+                button_text="マクロを起動",
                 on_launch=self._open_macro,
             )
         )
 
         layout.addWidget(
             ToolCard(
-                title="OSC 连通性测试（命令行）",
-                badge="调试工具",
+                title="OSC 接続テスト（CLI）",
+                badge="デバッグ",
                 badge_color="#7ab8ff",
-                description="在新终端窗口启动 test_osc.py，快速验证 VRChat 是否正常接收 Jump / LookHorizontal / UseRight。",
-                button_text="启动测试",
+                description="別ターミナルウィンドウで test_osc.py を起動し、VRChat が Jump / LookHorizontal / UseRight を受信できるか確認します。",
+                button_text="テスト起動",
                 on_launch=self._open_osc_test,
             )
         )
 
         layout.addStretch(1)
 
-        footer = QLabel("提示：请先在 VRChat 内开启 Action Menu → Options → OSC → Enabled；VRChat 窗口可被遮挡但请不要最小化。")
+        footer = QLabel("ヒント：先に VRChat 内で Action Menu → Options → OSC → Enabled を有効にしてください。ウィンドウは裏に隠してOKですが、最小化しないでください。")
         footer.setWordWrap(True)
         footer.setStyleSheet("font-size: 11px; color: #9097a5;")
         layout.addWidget(footer)

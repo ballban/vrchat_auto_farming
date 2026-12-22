@@ -125,17 +125,17 @@ def capture_window_rgb(hwnd: int) -> tuple[np.ndarray | None, str | None]:
     Returns (image, error_message). On success error_message is None.
     """
     if not hwnd or not win32gui.IsWindow(hwnd):
-        return None, "目标窗口已关闭或无效"
+        return None, "対象ウィンドウが閉じられたか無効です"
     if win32gui.IsIconic(hwnd):
-        return None, "目标窗口已最小化（请恢复窗口，可以放在其他窗口后面）"
+        return None, "対象ウィンドウが最小化されています（元に戻し、他のウィンドウの裏に配置してください）"
 
     try:
         cl_left, cl_top, cl_right, cl_bottom = win32gui.GetClientRect(hwnd)
         cl_w, cl_h = cl_right - cl_left, cl_bottom - cl_top
         if cl_w <= 0 or cl_h <= 0:
-            return None, "目标窗口尺寸无效"
+            return None, "対象ウィンドウのサイズが無効です"
     except win32gui.error as exc:
-        return None, f"读取窗口尺寸失败: {exc}"
+        return None, f"ウィンドウサイズの取得に失敗しました: {exc}"
 
     hwnd_dc = None
     mfc_dc = None
@@ -187,7 +187,7 @@ def capture_window_rgb(hwnd: int) -> tuple[np.ndarray | None, str | None]:
         rgb = _bitmap_to_rgb(save_dc.GetSafeHdc(), bitmap.GetHandle(), cl_w, cl_h)
         return rgb, None
     except Exception as exc:  # noqa: BLE001
-        return None, f"截图失败: {exc}"
+        return None, f"キャプチャに失敗しました: {exc}"
     finally:
         if save_dc is not None and old_obj is not None:
             try:
