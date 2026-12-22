@@ -2,14 +2,21 @@
 
 現在は **自動釣り MVP**・**OSC アクションシーケンサー**・**自動料理 & 15 分定期発注（Errands）** が利用できます（`PyQt6` + `numpy` + `pywin32` + 標準ライブラリのみの OSC クライアントを使用）。
 
+## 起動方法（メインランチャー）
+```powershell
+python main.py
+```
+メイン画面から各ツール（自動釣り / 自動料理 & 定期発注 / OSC アクションシーケンサー / OSC 接続テスト）を直接起動できます（各スクリプトを個別に起動することも可能です）。
+
 ## ファイル構成
+- `main.py`：各ツールページを起動するメインランチャー GUI。
 - `osc_client.py`：軽量な VRChat OSC UDP クライアント（デフォルト送信先：`127.0.0.1:9000`。終了時や中断時にボタン／軸入力を自動で `0` にリセットします）。
 - `test_osc.py`：ステップ 1 用の対話型テストスクリプト（OSC 接続や入力方式の確認に使用）。
 - `window_capture.py`：バックグラウンドウィンドウキャプチャ（`PrintWindow` + `PW_RENDERFULLCONTENT` ベース。他のウィンドウの裏に置いても取得可能ですが、最小化はしないでください）。
 - `detector.py`：EMA（指数移動平均）ベースラインを用いた純 NumPy 製のヒット検知器。
 - `fishing_app.py`：PyQt6 製のバックグラウンド自動釣り GUI（ROI 指定、リアルタイム波形、検出のみのテストモード、タイムアウト時の自動再キャスト）。
 - `macro_engine.py` / `macro_app.py`：VRChat OSC 用のアクションシーケンス実行エンジンおよび GUI（定点農業の視点スキャンや、料理パネル⇔発注パネルの移動マクロ作成に兼用可能）。
-- `cooking_config.py` / `vision_panel.py` / `panel_clicker.py` / `cooking_app.py`：自動料理（`Take` 自動回収・調理器具タブ別の `1/2/3` 料理指定・作成中数が満たされた際の静默待機）および 15 分ごとの定期発注（Errands）GUI。
+- `cooking_config.py` / `vision_panel.py` / `panel_clicker.py` / `cooking_app.py`：自動料理（`Take` 自動回収・調理器具タブ別の `1/2/3` 料理指定・作成中数が満たされた際の静黙待機）および 15 分ごとの定期発注（Errands、実機検証中）GUI。
 
 ## 1. 自動釣り
 ```powershell
