@@ -2,5 +2,6 @@ __pycache__/
 *.py[cod]
 .venv/
 fishing_config.json
+cooking_config.json
 macros/
 
