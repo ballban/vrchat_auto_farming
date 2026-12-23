@@ -1,5 +1,7 @@
 # VRChat ぽこぽこファーム 自動化補助ツール
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 現在は **自動釣り MVP**・**OSC アクションシーケンサー**・**自動料理 & 15 分定期発注（Errands）** が利用できます（`PyQt6` + `numpy` + `pywin32` + 標準ライブラリのみの OSC クライアントを使用）。
 
 ## 起動方法（メインランチャー）
@@ -45,3 +47,6 @@ python cooking_app.py
 
 ## 備考
 - `PrintWindow` で真っ黒な画面になる場合は、VRChat をボーダレスウィンドウモード（Borderless Windowed）に変更するか、`windows-capture` バックエンドへの切り替えを検討してください。
+
+## ライセンス
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（SPDX: `LicenseRef-MITNC-1.0`）の下で公開されています（原本：[the-shop/mitnc](https://github.com/the-shop/mitnc)）。
