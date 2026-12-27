@@ -56,9 +56,29 @@ class CookingDetection:
     active_tabs: list[DetectedTarget] = field(default_factory=list)
     take_buttons: list[DetectedTarget] = field(default_factory=list)
     cooking_bars: list[DetectedTarget] = field(default_factory=list)
+    slots: list[tuple[BoxNorm, str]] = field(default_factory=list)  # "ready" | "cooking" | "empty" | "locked"
     cook_buttons: list[DetectedTarget] = field(default_factory=list)
     cook_row_targets: dict[int, tuple[DetectedTarget, bool]] = field(default_factory=dict)
     tab_targets: dict[str, DetectedTarget] = field(default_factory=dict)
+
+    @property
+    def locked_count(self) -> int:
+        return sum(1 for _box, st in self.slots if st == "locked")
+
+    @property
+    def empty_count(self) -> int:
+        return sum(1 for _box, st in self.slots if st == "empty")
+
+    @property
+    def unlocked_count(self) -> int:
+        if not self.slots:
+            return 0
+        raw = sum(1 for _box, st in self.slots if st != "locked")
+        return max(1, min(8, raw))
+
+    @property
+    def occupied_count(self) -> int:
+        return sum(1 for _box, st in self.slots if st in ("ready", "cooking"))
 
 
 @dataclass
@@ -217,8 +237,11 @@ def _derive_cook_rows(rgb: np.ndarray, panel: BoxNorm) -> dict[int, tuple[Detect
     mask = np.zeros_like(cook_like)
     mask[y_min:y_max, x_min:x_max] = cook_like[y_min:y_max, x_min:x_max]
 
+    panel_area_px = max(1.0, (pw * sw) * (ph * sh))
+    cook_min_px = max(15, int(panel_area_px * 0.005))
+
     raw_blobs: list[tuple[BoxNorm, int]] = []
-    for box, area in _find_blobs(mask, min_px=55):
+    for box, area in _find_blobs(mask, min_px=cook_min_px):
         if box.h / ph < 0.042 or box.w / pw < 0.050 or box.w / pw > 0.16:
             continue
         raw_blobs.append((box, area))
@@ -267,16 +290,19 @@ def detect_cooking_panel(rgb: np.ndarray) -> CookingDetection:
     )
     s = _downsample(rgb, max_width=250)
     r, g, b = s[:, :, 0], s[:, :, 1], s[:, :, 2]
+    sh, sw = s.shape[:2]
 
     green = (g - r > 22) & (g - b > 35) & (g > 115)
-    orange = (r > 195) & (r - b > 95) & (g > 120) & (g < 205)
 
     pw, ph = panel.w, panel.h
     px_pad = 0.02 * pw
     py_top = max(0.0, panel.y1 - 0.03 * ph)
+    panel_area_px = max(1.0, (pw * sw) * (ph * sh))
+    tab_min_px = max(12, int(panel_area_px * 0.004))
+    cook_btn_min_px = max(15, int(panel_area_px * 0.005))
 
-    # 1. Classify green blobs strictly inside the panel bounds.
-    for box, area in _find_blobs(green, min_px=55):
+    # 1. Classify green blobs strictly inside the panel bounds (tabs & craftable Cook buttons).
+    for box, area in _find_blobs(green, min_px=tab_min_px):
         if not (panel.x1 - px_pad <= box.cx <= panel.x2 + px_pad and py_top <= box.cy <= panel.y2):
             continue
         rel_y = (box.cy - panel.y1) / ph
@@ -287,7 +313,7 @@ def detect_cooking_panel(rgb: np.ndarray) -> CookingDetection:
         if rel_h < 0.030 or rel_w < 0.050:
             continue
 
-        if rel_y < 0.138:
+        if rel_y < 0.118:
             # Appliance tab row (either selected tab or green Ready badge).
             closest_name = min(
                 result.tab_targets.keys(),
@@ -297,61 +323,78 @@ def detect_cooking_panel(rgb: np.ndarray) -> CookingDetection:
             result.active_tabs.append(
                 DetectedTarget("tab", closest_name, box, box.cx, box.cy, area)
             )
-        elif 0.138 <= rel_y <= 0.275 and rel_h >= 0.048:
-            # Ready campfire card: target the dark-green Take pill centroid directly.
-            sh, sw = s.shape[:2]
-            bx1 = max(0, int(box.x1 * sw))
-            bx2 = min(sw, max(bx1 + 1, int(box.x2 * sw)))
-            by1 = max(0, int(box.y1 * sh))
-            by2 = min(sh, max(by1 + 1, int(box.y2 * sh)))
-            patch = s[by1:by2, bx1:bx2]
-            pill = (patch[:, :, 1] > 115) & (patch[:, :, 0] < 105) & (patch[:, :, 2] < 105)
-            pys, pxs = np.where(pill)
-            if len(pys) >= 4:
-                take_x = (bx1 + float(pxs.mean())) / sw
-                take_y = (by1 + float(pys.mean())) / sh
-            else:
-                take_x = box.cx
-                take_y = box.y1 + box.h * 0.78
-            result.take_buttons.append(
-                DetectedTarget("take", "Take", box, take_x, take_y, area)
-            )
-        elif 0.28 <= rel_y <= 0.72 and rel_w <= 0.18:
+        elif 0.305 < rel_y <= 0.72 and rel_w <= 0.18 and area >= cook_btn_min_px:
             # Bright-green craftable Cook button (disabled/shortage buttons are muted gray/olive).
             result.cook_buttons.append(
                 DetectedTarget("cook", "Cook", box, box.cx, box.cy, area)
             )
 
-    # 2. Classify the 4 unlocked campfire slots (Free=flat cream sat=0.00, Cooking=dish icon/bar sat>55).
+    # 2. Classify all 8 campfire slots (2 rows x 4 cols) dynamically as ready / cooking / locked / empty.
+    #    Detect Take buttons per slot at full resolution so adjacent green cards never merge.
     sh_full, sw_full = rgb.shape[:2]
-    for i in range(4):
-        rx1 = 0.04 + i * 0.23
-        rx2 = rx1 + 0.20
-        bx1 = max(0.0, panel.x1 + rx1 * pw)
-        bx2 = min(1.0, panel.x1 + rx2 * pw)
-        by1 = max(0.0, panel.y1 + 0.135 * ph)
-        by2 = min(1.0, panel.y1 + 0.215 * ph)
-        px1 = max(0, min(sw_full - 1, int(bx1 * sw_full)))
-        px2 = max(px1 + 1, min(sw_full, int(bx2 * sw_full)))
-        py1 = max(0, min(sh_full - 1, int(by1 * sh_full)))
-        py2 = max(py1 + 1, min(sh_full, int(by2 * sh_full)))
-        patch = rgb[py1:py2, px1:px2].astype(np.int16)
-        if patch.size == 0:
-            continue
-        green_frac = float(((patch[:, :, 1] - patch[:, :, 0] > 22) & (patch[:, :, 1] - patch[:, :, 2] > 35) & (patch[:, :, 1] > 115)).mean())
-        if green_frac >= 0.08:
-            continue  # Already counted as a Ready/Take card above.
-        sat = patch.max(axis=2) - patch.min(axis=2)
-        sat_frac = float((sat > 55).mean())
-        if sat_frac >= 0.015:
+    row_ranges = ((0.126, 0.205), (0.215, 0.293))
+    slot_idx = 0
+    for ry1, ry2 in row_ranges:
+        for col in range(4):
+            slot_idx += 1
+            rx1 = 0.040 + col * 0.236
+            rx2 = rx1 + 0.210
+            bx1 = max(0.0, panel.x1 + rx1 * pw)
+            bx2 = min(1.0, panel.x1 + rx2 * pw)
+            by1 = max(0.0, panel.y1 + ry1 * ph)
+            by2 = min(1.0, panel.y1 + ry2 * ph)
             box = BoxNorm(bx1, by1, bx2, by2)
-            result.cooking_bars.append(
-                DetectedTarget("cooking_bar", f"Cooking {i + 1}", box, box.cx, box.cy)
+            px1 = max(0, min(sw_full - 1, int(bx1 * sw_full)))
+            px2 = max(px1 + 1, min(sw_full, int(bx2 * sw_full)))
+            py1 = max(0, min(sh_full - 1, int(by1 * sh_full)))
+            py2 = max(py1 + 1, min(sh_full, int(by2 * sh_full)))
+            patch = rgb[py1:py2, px1:px2].astype(np.int16)
+            if patch.size == 0:
+                result.slots.append((box, "empty"))
+                continue
+            green_frac = float(
+                (
+                    (patch[:, :, 1] - patch[:, :, 0] > 22)
+                    & (patch[:, :, 1] - patch[:, :, 2] > 35)
+                    & (patch[:, :, 1] > 115)
+                ).mean()
             )
+            dark_frac = float((patch.mean(axis=2) < 150).mean())
+            orange_frac = float(
+                (
+                    (patch[:, :, 0] > 195)
+                    & (patch[:, :, 0] - patch[:, :, 2] > 85)
+                    & (patch[:, :, 1] > 110)
+                    & (patch[:, :, 1] < 215)
+                ).mean()
+            )
+            sat_frac = float(((patch.max(axis=2) - patch.min(axis=2)) > 55).mean())
 
-    result.take_buttons.sort(key=lambda t: t.click_x)
+            if green_frac >= 0.08:
+                state = "ready"
+                pill = (patch[:, :, 1] > 115) & (patch[:, :, 0] < 105) & (patch[:, :, 2] < 105)
+                pys, pxs = np.where(pill)
+                if len(pys) >= 8:
+                    take_x = (px1 + float(pxs.mean())) / sw_full
+                    take_y = (py1 + float(pys.mean())) / sh_full
+                else:
+                    take_x = box.cx
+                    take_y = box.y1 + box.h * 0.78
+                result.take_buttons.append(
+                    DetectedTarget("take", f"Take {slot_idx}", box, take_x, take_y, int(patch.shape[0] * patch.shape[1]))
+                )
+            elif dark_frac >= 0.35:
+                state = "locked"
+            elif sat_frac >= 0.015 or orange_frac >= 0.02:
+                state = "cooking"
+                result.cooking_bars.append(
+                    DetectedTarget("cooking_bar", f"Cooking {slot_idx}", box, box.cx, box.cy)
+                )
+            else:
+                state = "empty"
+            result.slots.append((box, state))
+
     result.cook_buttons.sort(key=lambda t: t.click_y)
-    result.cooking_bars.sort(key=lambda t: t.click_x)
     result.active_tabs.sort(key=lambda t: t.area_px, reverse=True)
     return result
 

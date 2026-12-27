@@ -56,7 +56,8 @@ from vision_panel import (
 )
 from window_capture import WindowInfo, capture_window_rgb, list_capturable_windows
 
-COOKING_MAX_SLOTS = 4
+COOKING_MIN_SLOTS = 1
+COOKING_MAX_SLOTS = 8
 
 
 class DynamicPreviewWidget(QWidget):
@@ -158,11 +159,29 @@ class DynamicPreviewWidget(QWidget):
                 self._draw_target(p, tab, QColor(90, 240, 145), f"TAB: {tab.label}")
             for i, tb in enumerate(d.take_buttons, 1):
                 self._draw_target(p, tb, QColor(40, 235, 120), f"TAKE #{i}")
-            for i, bar in enumerate(d.cooking_bars, 1):
-                p.setPen(QPen(QColor(250, 170, 65), 2))
-                rect = self._to_rect(bar.box)
-                p.drawRect(rect)
-                p.drawText(rect.x(), rect.y() - 4, f"COOKING #{i}")
+            if d.slots:
+                for i, (sbox, state) in enumerate(d.slots, 1):
+                    if state == "ready":
+                        continue
+                    rect = self._to_rect(sbox)
+                    if state == "cooking":
+                        p.setPen(QPen(QColor(250, 170, 65), 2))
+                        p.drawRect(rect)
+                        p.drawText(rect.x() + 2, rect.y() + 12, f"C{i} 調理中")
+                    elif state == "locked":
+                        p.setPen(QPen(QColor(245, 200, 70), 2))
+                        p.drawRect(rect)
+                        p.drawText(rect.x() + 2, rect.y() + 12, f"C{i} 錠")
+                    else:
+                        p.setPen(QPen(QColor(110, 220, 170, 180), 1, Qt.PenStyle.DashLine))
+                        p.drawRect(rect)
+                        p.drawText(rect.x() + 2, rect.y() + 12, f"C{i} 空")
+            else:
+                for i, bar in enumerate(d.cooking_bars, 1):
+                    p.setPen(QPen(QColor(250, 170, 65), 2))
+                    rect = self._to_rect(bar.box)
+                    p.drawRect(rect)
+                    p.drawText(rect.x(), rect.y() - 4, f"COOKING #{i}")
             for row_idx, (target, craftable) in d.cook_row_targets.items():
                 color = QColor(90, 185, 255) if craftable else QColor(150, 155, 165, 140)
                 rect = self._to_rect(target.box)
@@ -434,7 +453,7 @@ class AutoCookingWindow(QMainWindow):
         note = QLabel(
             "動作順序：\n"
             "1. 緑色の TAKE カードがある → 一括回収して検証\n"
-            "2. 設定数量ぶん調理中／満枠（4枠） → 静黙待機（ウィンドウ／タブ切替なし）\n"
+            "2. 設定数量ぶん調理中／満枠（解放枠を自動認識：1〜8枠） → 静黙待機\n"
             "3. 空き枠があれば未作成の残り数量から 1/2/3 料理を作成し、なければ次のタブへ巡回（1巡ごとにリセット）"
         )
         note.setWordWrap(True)
@@ -549,9 +568,17 @@ class AutoCookingWindow(QMainWindow):
     def _target_dish_count(self) -> int:
         return sum(qty for _, _, qty in self._selected_cook_targets())
 
-    def _cook_slot_cap(self) -> int:
+    def _detected_unlocked_slots(self, det: CookingDetection | None = None) -> int:
+        d = det if det is not None else self.last_cook_det
+        if d.panel is not None and d.unlocked_count > 0:
+            return max(COOKING_MIN_SLOTS, min(COOKING_MAX_SLOTS, d.unlocked_count))
+        return COOKING_MAX_SLOTS
+
+    def _cook_slot_cap(self, det: CookingDetection | None = None) -> int:
         total = self._target_dish_count()
-        return min(COOKING_MAX_SLOTS, total) if total > 0 else 0
+        if total <= 0:
+            return 0
+        return min(self._detected_unlocked_slots(det), total)
 
     def _reset_cook_quota(self) -> None:
         self._cook_quota_left = {
@@ -1031,8 +1058,8 @@ class AutoCookingWindow(QMainWindow):
                     return "no_change"
             return "take"
 
-        # 2. If active cooking dishes already satisfy the target/slot cap, stay silent.
-        slot_cap = self._cook_slot_cap()
+        # 2. If active cooking dishes already satisfy the target/unlocked slot cap, stay silent.
+        slot_cap = self._cook_slot_cap(det)
         if slot_cap <= 0 or len(det.cooking_bars) >= slot_cap:
             self._cook_skipped_tabs.clear()
             return "full"
@@ -1136,15 +1163,16 @@ class AutoCookingWindow(QMainWindow):
 
         d = self.last_cook_det
         target_count = self._target_dish_count()
-        slot_cap = self._cook_slot_cap()
+        unlocked = self._detected_unlocked_slots(d)
+        slot_cap = self._cook_slot_cap(d)
         if self.tabs.currentIndex() == 0:
             if d.panel is None:
                 self.detect_summary_label.setText("料理パネル未検出")
             else:
                 tabs_str = ",".join(t.label for t in d.active_tabs) or "-"
-                cap_str = f"{slot_cap}（1巡合計 {target_count}）" if target_count > COOKING_MAX_SLOTS else f"{slot_cap}"
+                cap_str = f"{slot_cap}（1巡合計 {target_count}）" if target_count > unlocked else f"{slot_cap}"
                 self.detect_summary_label.setText(
-                    f"現在のタブ: {tabs_str} | 回収TAKE: {len(d.take_buttons)} | 調理中: {len(d.cooking_bars)}/{cap_str} | 作成可COOK: {len(d.cook_buttons)}"
+                    f"タブ: {tabs_str} | 解放枠: {d.unlocked_count}/8 | 回収TAKE: {len(d.take_buttons)} | 調理中: {len(d.cooking_bars)}/{cap_str} | 空き: {d.empty_count} | 錠: {d.locked_count}"
                 )
         else:
             e = self.last_err_det
