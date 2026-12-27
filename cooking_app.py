@@ -45,7 +45,7 @@ from PyQt6.QtWidgets import (
 from cooking_config import APPLIANCE_NAMES, CookingConfig, load_cooking_config, save_cooking_config
 from macro_engine import MacroPreset, MacroRunner, list_presets
 from osc_client import VRChatOSCClient
-from panel_clicker import PanelClicker
+from panel_clicker import PanelClicker, capture_cursor_normalized
 from timer_ocr import read_cooking_timers
 from vision_panel import (
     BoxNorm,
@@ -267,9 +267,19 @@ class AutoCookingWindow(QMainWindow):
         self._cook_skipped_tabs: set[str] = set()
         self._cook_retry_counts: dict[tuple[str, int], int] = {}
         self._cook_failed_rows: set[tuple[str, int]] = set()
+        self._pending_cook_attempt: tuple[str, list[int], int, int, int] | None = None
+        self._tab_switch_retries: dict[str, int] = {}
         self._slot_timer_deadlines: dict[int, float] = {}
         self._errands_quota_left: dict[int, int] = {}
         self._errands_no_panel_logged = False
+        self._errands_move_retries = 0
+        self._errands_in_place_retries = 0
+        self._cook_move_retries = 0
+        self._cook_no_panel_count = 0
+        self._nav_test_active = False
+        self._nav_test_use_pitch_reset = False
+        self._pending_errands_pitch_reset = False
+        self._ui_loading = True
         self.last_error: str | None = None
         self.last_cook_det = CookingDetection()
         self.last_err_det = ErrandsDetection()
@@ -296,6 +306,7 @@ class AutoCookingWindow(QMainWindow):
         self._populate_errands_rules_table()
         self._reset_cook_quota()
         self._reset_errands_quota()
+        self._ui_loading = False
 
         self.timer = QTimer(self)
         self.timer.setInterval(400)
@@ -502,13 +513,93 @@ class AutoCookingWindow(QMainWindow):
         self.errands_interval_spin.valueChanged.connect(self._sync_settings)
         ef.addRow("料理と連携時の発注間隔:", self.errands_interval_spin)
 
+        self.enable_respawn_chk = QCheckBox("移動前に Esc → Respawn を自動実行する")
+        self.enable_respawn_chk.setChecked(self.cfg.enable_respawn)
+        self.enable_respawn_chk.toggled.connect(self._sync_settings)
+        ef.addRow("", self.enable_respawn_chk)
+
+        resp_row = QHBoxLayout()
+        self.respawn_x_spin = QDoubleSpinBox()
+        self.respawn_x_spin.setRange(0.0, 1.0)
+        self.respawn_x_spin.setDecimals(4)
+        self.respawn_x_spin.setSingleStep(0.01)
+        self.respawn_x_spin.setValue(self.cfg.respawn_btn_x)
+        self.respawn_x_spin.valueChanged.connect(self._on_respawn_coord_changed)
+        resp_row.addWidget(QLabel("X:"))
+        resp_row.addWidget(self.respawn_x_spin)
+
+        self.respawn_y_spin = QDoubleSpinBox()
+        self.respawn_y_spin.setRange(0.0, 1.0)
+        self.respawn_y_spin.setDecimals(4)
+        self.respawn_y_spin.setSingleStep(0.01)
+        self.respawn_y_spin.setValue(self.cfg.respawn_btn_y)
+        self.respawn_y_spin.valueChanged.connect(self._on_respawn_coord_changed)
+        resp_row.addWidget(QLabel("Y:"))
+        resp_row.addWidget(self.respawn_y_spin)
+
+        self.pick_respawn_btn = QPushButton("3秒後に座標取得")
+        self.pick_respawn_btn.clicked.connect(self._pick_respawn_coords)
+        resp_row.addWidget(self.pick_respawn_btn)
+
+        self.test_respawn_btn = QPushButton("Respawn テスト")
+        self.test_respawn_btn.clicked.connect(self._test_respawn)
+        resp_row.addWidget(self.test_respawn_btn)
+        ef.addRow("Respawn ボタン位置:", resp_row)
+
+        self.respawn_status_label = QLabel()
+        self._update_respawn_status_label()
+        ef.addRow("", self.respawn_status_label)
+
+        rwait_row = QHBoxLayout()
+        self.respawn_wait_spin = QDoubleSpinBox()
+        self.respawn_wait_spin.setRange(0.2, 10.0)
+        self.respawn_wait_spin.setSingleStep(0.1)
+        self.respawn_wait_spin.setSuffix(" s")
+        self.respawn_wait_spin.setValue(self.cfg.respawn_post_wait_sec)
+        self.respawn_wait_spin.valueChanged.connect(self._sync_settings)
+        rwait_row.addWidget(self.respawn_wait_spin)
+
+        self.reset_pitch_before_errands_chk = QCheckBox("買い物移動前にも視点リセット（再試行時は常に実行）")
+        self.reset_pitch_before_errands_chk.setChecked(self.cfg.reset_pitch_before_errands)
+        self.reset_pitch_before_errands_chk.toggled.connect(self._sync_settings)
+        rwait_row.addWidget(self.reset_pitch_before_errands_chk)
+        ef.addRow("Respawn 後待機:", rwait_row)
+
+        retry_row = QHBoxLayout()
+        self.retry_on_fail_chk = QCheckBox("パネル認識失敗時に Respawn してやり直す")
+        self.retry_on_fail_chk.setChecked(self.cfg.retry_on_panel_fail)
+        self.retry_on_fail_chk.toggled.connect(self._sync_settings)
+        retry_row.addWidget(self.retry_on_fail_chk)
+        retry_row.addWidget(QLabel("上限:"))
+        self.max_retries_spin = QSpinBox()
+        self.max_retries_spin.setRange(0, 10)
+        self.max_retries_spin.setValue(self.cfg.max_move_retries)
+        self.max_retries_spin.valueChanged.connect(self._sync_settings)
+        retry_row.addWidget(self.max_retries_spin)
+        retry_row.addStretch(1)
+        ef.addRow("失敗時リトライ:", retry_row)
+
+        self.reset_pitch_combo = QComboBox()
         self.walk_to_combo = QComboBox()
         self.walk_back_combo = QComboBox()
+        self.reset_pitch_combo.currentIndexChanged.connect(self._sync_macro_selections)
+        self.walk_to_combo.currentIndexChanged.connect(self._sync_macro_selections)
+        self.walk_back_combo.currentIndexChanged.connect(self._sync_macro_selections)
         reload_btn = QPushButton("macro_app プリセット一覧を更新")
         reload_btn.clicked.connect(self._refresh_macro_combos)
-        ef.addRow("発注パネルへ移動マクロ:", self.walk_to_combo)
-        ef.addRow("料理パネルへ戻るマクロ:", self.walk_back_combo)
-        ef.addRow("", reload_btn)
+        ef.addRow("視点リセットマクロ:", self.reset_pitch_combo)
+        ef.addRow("原点 → 買い物板マクロ:", self.walk_to_combo)
+        ef.addRow("原点 → 料理板マクロ:", self.walk_back_combo)
+
+        move_btn_row = QHBoxLayout()
+        move_btn_row.addWidget(reload_btn)
+        self.test_go_errands_btn = QPushButton("テスト: 買い物板へ移動")
+        self.test_go_errands_btn.clicked.connect(lambda: self._run_move_sequence_test("to_errands"))
+        move_btn_row.addWidget(self.test_go_errands_btn)
+        self.test_go_cooking_btn = QPushButton("テスト: 料理板へ戻る")
+        self.test_go_cooking_btn.clicked.connect(lambda: self._run_move_sequence_test("to_cooking"))
+        move_btn_row.addWidget(self.test_go_cooking_btn)
+        ef.addRow("", move_btn_row)
         layout.addWidget(e_box)
 
         rules_box = QGroupBox("現在のページの 5 物品（チェック＋数量を入力、変更は自動保存）")
@@ -654,10 +745,98 @@ class AutoCookingWindow(QMainWindow):
         return timers
 
     def _sync_settings(self) -> None:
+        if self._ui_loading:
+            return
         self.cfg.enable_tab_scan = self.tab_scan_chk.isChecked()
         self.cfg.enable_errands = self.enable_errands_chk.isChecked()
         self.cfg.errands_interval_min = self.errands_interval_spin.value()
         self.cfg.errands_check_interval_sec = self.errands_check_spin.value()
+        self.cfg.enable_respawn = self.enable_respawn_chk.isChecked()
+        self.cfg.respawn_post_wait_sec = self.respawn_wait_spin.value()
+        self.cfg.reset_pitch_before_errands = self.reset_pitch_before_errands_chk.isChecked()
+        self.cfg.retry_on_panel_fail = self.retry_on_fail_chk.isChecked()
+        self.cfg.max_move_retries = self.max_retries_spin.value()
+        save_cooking_config(self.cfg)
+
+    def _on_respawn_coord_changed(self) -> None:
+        if self._ui_loading:
+            return
+        self.cfg.respawn_btn_x = self.respawn_x_spin.value()
+        self.cfg.respawn_btn_y = self.respawn_y_spin.value()
+        self.cfg.respawn_btn_calibrated = (self.cfg.respawn_btn_x > 0.0 or self.cfg.respawn_btn_y > 0.0)
+        self._update_respawn_status_label()
+        save_cooking_config(self.cfg)
+
+    def _update_respawn_status_label(self) -> None:
+        if self.cfg.respawn_btn_calibrated:
+            self.respawn_status_label.setText(
+                f"設定済: ({self.cfg.respawn_btn_x:.4f}, {self.cfg.respawn_btn_y:.4f})"
+            )
+            self.respawn_status_label.setStyleSheet("color: #5ce0a8; font-size: 11px;")
+        else:
+            self.respawn_status_label.setText(
+                "未設定：VRChat で Esc を開いて Respawn ボタンにマウスを合わせ「3秒後に座標取得」を押してください"
+            )
+            self.respawn_status_label.setStyleSheet("color: #f5c846; font-size: 11px;")
+
+    def _pick_respawn_coords(self) -> None:
+        if not self.selected_hwnd:
+            self._log("先に VRChat ウィンドウを選択してください。")
+            return
+        self._log("3 秒後にマウス位置を Respawn ボタン座標として記録します。VRChat の Esc メニューで Respawn 上にカーソルを合わせてください...")
+        self.pick_respawn_btn.setEnabled(False)
+
+        def _capture() -> None:
+            pos = capture_cursor_normalized(self.selected_hwnd)
+            self.pick_respawn_btn.setEnabled(True)
+            if pos is None:
+                self._log("カーソル座標の取得に失敗しました。")
+                return
+            nx, ny = pos
+            self._ui_loading = True
+            self.respawn_x_spin.setValue(nx)
+            self.respawn_y_spin.setValue(ny)
+            self._ui_loading = False
+            self.cfg.respawn_btn_x = nx
+            self.cfg.respawn_btn_y = ny
+            self.cfg.respawn_btn_calibrated = True
+            self._update_respawn_status_label()
+            save_cooking_config(self.cfg)
+            self._log(f"Respawn ボタン座標を保存しました: ({nx:.4f}, {ny:.4f})")
+
+        QTimer.singleShot(3000, _capture)
+
+    def _test_respawn(self) -> None:
+        if not self.selected_hwnd:
+            self._log("先に VRChat ウィンドウを選択してください。")
+            return
+        if not self.cfg.respawn_btn_calibrated:
+            self._log("先に Respawn ボタン座標を設定してください。")
+            return
+        if self.busy or self.running:
+            self._log("実行中はテストできません。")
+            return
+
+        def _job() -> str:
+            clicker = self._make_clicker()
+            clicker.trigger_respawn(
+                self.selected_hwnd,
+                self.cfg.respawn_btn_x,
+                self.cfg.respawn_btn_y,
+                menu_wait_sec=self.cfg.respawn_menu_wait_sec,
+                post_respawn_wait_sec=self.cfg.respawn_post_wait_sec,
+            )
+            self.logSignal.emit(f"Respawn テスト完了 | {clicker.last_diag}")
+            return "respawn_test_ok"
+
+        self._run_in_worker("Respawn テスト中...", _job)
+
+    def _sync_macro_selections(self) -> None:
+        if self._ui_loading:
+            return
+        self.cfg.reset_pitch_macro_name = self._combo_preset_name(self.reset_pitch_combo)
+        self.cfg.walk_to_errands_macro_name = self._combo_preset_name(self.walk_to_combo)
+        self.cfg.walk_to_cooking_macro_name = self._combo_preset_name(self.walk_back_combo)
         save_cooking_config(self.cfg)
 
     def _reset_errands_quota(self) -> None:
@@ -667,17 +846,109 @@ class AutoCookingWindow(QMainWindow):
             if rule.enabled
         }
 
+    def _is_valid_cooking_panel(self, det: CookingDetection) -> bool:
+        if det.panel is None or det.panel.w > 0.72:
+            return False
+        return len(det.active_tabs) >= 1 or (len(det.slots) == 8 and len(det.cook_row_targets) >= 2)
+
+    def _is_valid_errands_panel(self, det: ErrandsDetection) -> bool:
+        return det.panel is not None and det.panel.w >= 0.30 and len(det.order_buttons) >= 4
+
+    def _can_use_respawn(self) -> bool:
+        return self.cfg.enable_respawn and self.cfg.respawn_btn_calibrated and bool(self.selected_hwnd)
+
+    def _has_combo_macro(self, combo: QComboBox) -> bool:
+        idx = combo.currentData()
+        return idx is not None and 0 <= int(idx) < len(self.presets)
+
+    def _start_respawn_step(self, next_phase: str) -> None:
+        self.phase = next_phase
+        self._log("Esc → Respawn を実行します...")
+
+        def _job() -> str:
+            clicker = self._make_clicker()
+            clicker.trigger_respawn(
+                self.selected_hwnd,
+                self.cfg.respawn_btn_x,
+                self.cfg.respawn_btn_y,
+                menu_wait_sec=self.cfg.respawn_menu_wait_sec,
+                post_respawn_wait_sec=self.cfg.respawn_post_wait_sec,
+            )
+            self.logSignal.emit(f"Respawn 完了 | {clicker.last_diag}")
+            return "respawn_done"
+
+        self._run_in_worker("Respawn 実行中...", _job)
+
+    def _start_go_to_errands(self, use_pitch_reset: bool | None = None) -> None:
+        if use_pitch_reset is None:
+            use_pitch_reset = self.cfg.reset_pitch_before_errands
+        self._pending_errands_pitch_reset = bool(use_pitch_reset)
+        self._errands_in_place_retries = 0
+        if self._can_use_respawn():
+            self._start_respawn_step("respawn_for_errands")
+            return
+        if self._pending_errands_pitch_reset and self._start_walk_macro(self.reset_pitch_combo, "pitch_reset_for_errands"):
+            return
+        if self._start_walk_macro(self.walk_to_combo, "walk_to_errands"):
+            return
+        if self._nav_test_active:
+            self._nav_test_active = False
+            self.status_label.setText("移動テスト完了（マクロ未選択）")
+            return
+        self.phase = "ordering"
+
+    def _start_return_to_cooking(self) -> None:
+        if self._can_use_respawn():
+            self._start_respawn_step("respawn_for_cooking")
+            return
+        if self._start_walk_macro(self.reset_pitch_combo, "pitch_reset_for_cooking"):
+            return
+        if self._start_walk_macro(self.walk_back_combo, "walk_to_cooking"):
+            return
+        if self._nav_test_active:
+            self._nav_test_active = False
+            self.status_label.setText("移動テスト完了（マクロ未選択）")
+            return
+        self.phase = "cooking"
+        self.status_label.setText("実行中（バックグラウンド監視）")
+
+    def _run_move_sequence_test(self, direction: str) -> None:
+        if not self.selected_hwnd:
+            self._log("先に VRChat ウィンドウを選択してください。")
+            return
+        if self.running or self.busy or (self.runner and self.runner.is_running):
+            self._log("実行中は移動テストを開始できません。")
+            return
+        self._nav_test_active = True
+        if direction == "to_errands":
+            self._log("=== テスト開始: Respawn → 原点 → Errands ===")
+            self._start_go_to_errands(use_pitch_reset=self.cfg.reset_pitch_before_errands)
+        else:
+            self._log("=== テスト開始: Respawn → 視点リセット → 原点 → 料理板 ===")
+            self._start_return_to_cooking()
+
+    def _combo_preset_name(self, combo: QComboBox) -> str:
+        idx = combo.currentData()
+        if idx is None or int(idx) < 0 or int(idx) >= len(self.presets):
+            return ""
+        return self.presets[int(idx)].name
+
     def _refresh_macro_combos(self) -> None:
         self.presets = list_presets()
-        for combo in (self.walk_to_combo, self.walk_back_combo):
-            prev = combo.currentText()
+        specs = (
+            (self.reset_pitch_combo, self.cfg.reset_pitch_macro_name, "（視点リセットなし）"),
+            (self.walk_to_combo, self.cfg.walk_to_errands_macro_name, "（移動マクロなし）"),
+            (self.walk_back_combo, self.cfg.walk_to_cooking_macro_name, "（移動マクロなし）"),
+        )
+        for combo, saved_name, empty_label in specs:
+            combo.blockSignals(True)
             combo.clear()
-            combo.addItem("（移動マクロなし／現在このパネルの前）", -1)
+            combo.addItem(empty_label, -1)
             for idx, preset in enumerate(self.presets):
                 combo.addItem(preset.name, idx)
-            p_idx = combo.findText(prev)
-            if p_idx >= 0:
-                combo.setCurrentIndex(p_idx)
+            p_idx = combo.findText(saved_name) if saved_name else -1
+            combo.setCurrentIndex(p_idx if p_idx >= 0 else 0)
+            combo.blockSignals(False)
 
     def _populate_errands_rules_table(self) -> None:
         self._errands_table_loading = True
@@ -805,6 +1076,35 @@ class AutoCookingWindow(QMainWindow):
     def _on_worker_done(self, msg: str) -> None:
         self.busy = False
         self.last_action_at = time.monotonic()
+        if msg == "respawn_test_ok":
+            self.status_label.setText("Respawn テスト完了")
+            return
+        if msg == "respawn_done":
+            if not self.running and not self._nav_test_active:
+                self.status_label.setText("待機")
+                return
+            if self.phase == "respawn_for_errands":
+                if self._pending_errands_pitch_reset and self._start_walk_macro(self.reset_pitch_combo, "pitch_reset_for_errands"):
+                    return
+                if self._start_walk_macro(self.walk_to_combo, "walk_to_errands"):
+                    return
+                if self._nav_test_active:
+                    self._nav_test_active = False
+                    self.status_label.setText("テスト完了: 買い物板移動（マクロ未選択）")
+                    return
+                self.phase = "ordering"
+                return
+            if self.phase == "respawn_for_cooking":
+                if self._start_walk_macro(self.reset_pitch_combo, "pitch_reset_for_cooking"):
+                    return
+                if self._start_walk_macro(self.walk_back_combo, "walk_to_cooking"):
+                    return
+                if self._nav_test_active:
+                    self._nav_test_active = False
+                    self.status_label.setText("テスト完了: 料理板復帰（マクロ未選択）")
+                    return
+                self.phase = "cooking"
+                return
         if self.running and self.run_mode == "errands_only":
             interval = self.cfg.errands_check_interval_sec
             # If we just placed orders and slots are still open (partial retry), re-check quickly.
@@ -814,11 +1114,55 @@ class AutoCookingWindow(QMainWindow):
                 self.next_errands_check_at = self.last_action_at + interval
             self.status_label.setText(f"自動購入 実行中（次回チェック {int(self.next_errands_check_at - self.last_action_at)}s 後）")
             return
-        if self.running and self.phase == "ordering" and msg in ("発注完了", "発注リトライ", "発注確認完了", "キャプチャ失敗"):
-            if not self._start_walk_macro(self.walk_back_combo, "walk_to_cooking"):
-                self.phase = "cooking"
-                self.status_label.setText("実行中（バックグラウンド監視）")
+        if self.running and self.phase == "ordering":
+            if msg == "errands_no_panel":
+                can_retry = (
+                    self.cfg.retry_on_panel_fail
+                    and self._errands_move_retries < self.cfg.max_move_retries
+                    and (self._can_use_respawn() or self._has_combo_macro(self.walk_to_combo))
+                )
+                if can_retry:
+                    self._errands_move_retries += 1
+                    self.logSignal.emit(
+                        f"Errands パネル認識失敗のため Respawn してやり直します ({self._errands_move_retries}/{self.cfg.max_move_retries})"
+                    )
+                    self._start_go_to_errands(use_pitch_reset=True)
+                    return
+                self.logSignal.emit("Errands パネルを確認できなかったため、料理板へ戻ります。")
+                self._errands_move_retries = 0
+                self.next_errands_at = self.last_action_at + self.cfg.errands_interval_min * 60.0
+                self._start_return_to_cooking()
+                return
+            if msg == "発注リトライ" and self._errands_in_place_retries < 2:
+                self._errands_in_place_retries += 1
+                self.status_label.setText("発注リトライ待機中...")
+                return
+            if msg in ("発注完了", "発注リトライ", "発注確認完了", "キャプチャ失敗"):
+                self._errands_move_retries = 0
+                self._errands_in_place_retries = 0
+                self.next_errands_at = self.last_action_at + self.cfg.errands_interval_min * 60.0
+                self._start_return_to_cooking()
+                return
         elif self.running and self.phase == "cooking":
+            if msg == "no_panel":
+                self._cook_no_panel_count += 1
+                can_retry = (
+                    self._cook_no_panel_count >= 2
+                    and self.cfg.retry_on_panel_fail
+                    and self._cook_move_retries < self.cfg.max_move_retries
+                    and (self._can_use_respawn() or self._has_combo_macro(self.walk_back_combo))
+                )
+                if can_retry:
+                    self._cook_no_panel_count = 0
+                    self._cook_move_retries += 1
+                    self.logSignal.emit(
+                        f"料理パネル認識失敗のため Respawn して戻り直します ({self._cook_move_retries}/{self.cfg.max_move_retries})"
+                    )
+                    self._start_return_to_cooking()
+                    return
+            elif msg != "キャプチャ失敗":
+                self._cook_no_panel_count = 0
+                self._cook_move_retries = 0
             if msg in ("take", "cook", "tab"):
                 self.next_cook_check_at = self.last_action_at + 0.8
                 self.status_label.setText("調理操作を続行中...")
@@ -877,14 +1221,20 @@ class AutoCookingWindow(QMainWindow):
     def _toggle_running(self) -> None:
         if self.running and self.run_mode == "cooking":
             self.running = False
+            self._nav_test_active = False
             self.stop_event.set()
             if self.runner and self.runner.is_running:
                 self.runner.stop()
             self.osc.reset_all()
             self.phase = "cooking"
+            self._errands_move_retries = 0
+            self._cook_move_retries = 0
+            self._cook_no_panel_count = 0
             self._cook_skipped_tabs.clear()
             self._cook_failed_rows.clear()
             self._cook_retry_counts.clear()
+            self._pending_cook_attempt = None
+            self._tab_switch_retries.clear()
             self._slot_timer_deadlines.clear()
             self.toggle_btn.setText("自動料理を開始")
             self.errands_toggle_btn.setEnabled(True)
@@ -903,7 +1253,14 @@ class AutoCookingWindow(QMainWindow):
         self._cook_skipped_tabs.clear()
         self._cook_failed_rows.clear()
         self._cook_retry_counts.clear()
+        self._pending_cook_attempt = None
+        self._tab_switch_retries.clear()
         self._slot_timer_deadlines.clear()
+        self._errands_move_retries = 0
+        self._errands_in_place_retries = 0
+        self._cook_move_retries = 0
+        self._cook_no_panel_count = 0
+        self._nav_test_active = False
         self._reset_cook_quota()
         self._reset_errands_quota()
         self.next_cook_check_at = time.monotonic()
@@ -972,14 +1329,46 @@ class AutoCookingWindow(QMainWindow):
         return True
 
     def _on_walk_done(self, reason: str) -> None:
-        if not self.running:
+        if not self.running and not self._nav_test_active:
             return
-        self._log(f"移動マクロ完了: {reason}")
-        if self.phase == "walk_to_errands":
+        self._log(f"マクロ完了 ({self.phase}): {reason}")
+        if reason in ("停止しました", "キャンセルされました"):
+            self._nav_test_active = False
+            self.status_label.setText(reason)
+            return
+        if self.phase == "pitch_reset_for_errands":
+            if self._start_walk_macro(self.walk_to_combo, "walk_to_errands"):
+                return
+            if self._nav_test_active:
+                self._nav_test_active = False
+                self.status_label.setText("テスト完了: 視点リセット")
+                return
             self.phase = "ordering"
-        elif self.phase == "walk_to_cooking":
-            self.phase = "cooking"
-            self.status_label.setText("実行中（バックグラウンド監視）")
+            return
+        if self.phase == "walk_to_errands":
+            if self._nav_test_active:
+                self._nav_test_active = False
+                self.status_label.setText("テスト完了: 買い物板前に到着")
+                return
+            self.phase = "ordering"
+            self.status_label.setText("Errands 前に到着、発注を確認します...")
+            return
+        if self.phase == "pitch_reset_for_cooking":
+            if self._start_walk_macro(self.walk_back_combo, "walk_to_cooking"):
+                return
+            if self._nav_test_active:
+                self._nav_test_active = False
+                self.status_label.setText("テスト完了: 視点リセット")
+                return
+            self.phase = "verify_cooking"
+            return
+        if self.phase == "walk_to_cooking":
+            if self._nav_test_active:
+                self._nav_test_active = False
+                self.status_label.setText("テスト完了: 料理板前に到着")
+                return
+            self.phase = "verify_cooking"
+            self.status_label.setText("料理パネルを確認中...")
 
     def _update_stats(self) -> None:
         now = time.monotonic()
@@ -1016,11 +1405,11 @@ class AutoCookingWindow(QMainWindow):
         if frame is None:
             return "キャプチャ失敗"
         det = detect_errands_panel(frame)
-        if det.panel is None:
+        if not self._is_valid_errands_panel(det):
             if not self._errands_no_panel_logged:
                 self._errands_no_panel_logged = True
                 self.logSignal.emit("現在の画面に Errands 発注パネルが見つかりません。")
-            return "発注確認完了"
+            return "errands_no_panel"
         self._errands_no_panel_logged = False
 
         empty_before = det.empty_count
@@ -1147,11 +1536,33 @@ class AutoCookingWindow(QMainWindow):
         if frame is None:
             return "キャプチャ失敗"
         det = detect_cooking_panel(frame)
-        if det.panel is None:
+        if not self._is_valid_cooking_panel(det):
             self.logSignal.emit("料理パネルが見つかりません。パネルの方を向いてください。")
             return "no_panel"
 
         clicker = self._make_clicker()
+
+        # 0. Reconcile any delayed cooking start from the previous attempt BEFORE clicking again (prevents double-cook!).
+        if self._pending_cook_attempt is not None:
+            p_tab, p_rows, b_bars, b_empty, b_ready = self._pending_cook_attempt
+            self._pending_cook_attempt = None
+            cook_delta = max(0, len(det.cooking_bars) - b_bars)
+            empty_delta = max(0, b_empty - det.empty_count)
+            ready_delta = max(0, len(det.take_buttons) - b_ready)
+            late_delta = min(len(p_rows), max(cook_delta, empty_delta, ready_delta))
+            if late_delta > 0:
+                self.cook_count += late_delta
+                for r in p_rows[:late_delta]:
+                    key = (p_tab, r)
+                    if key in self._cook_quota_left:
+                        self._cook_quota_left[key] = max(0, self._cook_quota_left[key] - 1)
+                    self._cook_retry_counts.pop(key, None)
+                self._cook_skipped_tabs.clear()
+                self.statsSignal.emit()
+                self.logSignal.emit(
+                    f"遅延反映を検出 ({p_tab}): {late_delta}/{len(p_rows)} を計上し、二重調理を防止しました。"
+                )
+                return "cook"
 
         # 1. Batch-click all visible green Take cards in one quick burst, then poll to verify.
         if det.take_buttons:
@@ -1239,7 +1650,7 @@ class AutoCookingWindow(QMainWindow):
                         f"まとめて調理開始 ({cur_tab_name}): {', '.join(plan_desc)}（空き枠 {det.empty_count}）"
                     )
                     clicker.click_points(self.selected_hwnd, points, gap_sec=0.45)
-                    timeout_sec = min(3.8, 1.8 + 0.25 * len(points))
+                    timeout_sec = min(5.0, 2.6 + 0.35 * len(points))
                     delta, after_frame, after_det = self._poll_batch_cook_verified(
                         len(points),
                         before_cook_bars,
@@ -1250,6 +1661,7 @@ class AutoCookingWindow(QMainWindow):
                     if self.stop_event.is_set():
                         return "停止しました"
                     if delta > 0:
+                        self._pending_cook_attempt = None
                         self.cook_count += delta
                         for r in plan_rows[:delta]:
                             key = (cur_tab_name, r)
@@ -1277,10 +1689,18 @@ class AutoCookingWindow(QMainWindow):
                         retries = self._cook_retry_counts.get(tab_key, 0) + 1
                         self._cook_retry_counts[tab_key] = retries
                         if retries < 2:
+                            self._pending_cook_attempt = (
+                                cur_tab_name,
+                                list(plan_rows),
+                                before_cook_bars,
+                                before_empty,
+                                before_ready,
+                            )
                             self.logSignal.emit(
-                                f"警告: {cur_tab_name} の反応がないため再試行します（{retries}/1）| {clicker.last_diag}"
+                                f"警告: {cur_tab_name} の反応がないため再試行前に再確認します（{retries}/1）| {clicker.last_diag}"
                             )
                             return "retry"
+                        self._pending_cook_attempt = None
                         for r in set(plan_rows):
                             self._cook_failed_rows.add((cur_tab_name, r))
                         self.logSignal.emit(
@@ -1321,9 +1741,39 @@ class AutoCookingWindow(QMainWindow):
                 self.tab_cycle_idx = (idx + 1) % max(1, len(pending_tabs))
                 tt = det.tab_targets[target_name]
                 clicker.click_point(self.selected_hwnd, tt.click_x, tt.click_y)
-                if self.stop_event.wait(self.cfg.tab_switch_wait_sec):
-                    return "停止しました"
-                self.logSignal.emit(f"調理器具タブを切替 -> {target_name}")
+                deadline = time.monotonic() + max(1.8, self.cfg.tab_switch_wait_sec + 1.0)
+                switched_ok = False
+                seen_tab = cur_tab_name
+                while not self.stop_event.is_set():
+                    if self.stop_event.wait(0.30):
+                        return "停止しました"
+                    after = self._capture_latest()
+                    if after is not None:
+                        ad = detect_cooking_panel(after)
+                        if ad.panel is not None and ad.active_tabs:
+                            seen_tab = ad.active_tabs[0].label
+                            if seen_tab == target_name:
+                                switched_ok = True
+                                break
+                    if time.monotonic() >= deadline:
+                        break
+                if switched_ok:
+                    self._tab_switch_retries.pop(target_name, None)
+                    self.logSignal.emit(f"調理器具タブを切替確認 -> {target_name}")
+                    return "tab"
+                t_retries = self._tab_switch_retries.get(target_name, 0) + 1
+                self._tab_switch_retries[target_name] = t_retries
+                if t_retries < 2:
+                    self.tab_cycle_idx = idx
+                    self.logSignal.emit(
+                        f"警告: タブ切替未確認 ({seen_tab} -> {target_name}) のため再試行します ({t_retries}/1) | {clicker.last_diag}"
+                    )
+                    return "retry"
+                self._tab_switch_retries.pop(target_name, None)
+                self._cook_skipped_tabs.add(target_name)
+                self.logSignal.emit(
+                    f"警告: タブ {target_name} への切替に失敗したためスキップします | {clicker.last_diag}"
+                )
                 return "tab"
         self._cook_skipped_tabs.clear()
         self._cook_failed_rows.clear()
@@ -1404,19 +1854,52 @@ class AutoCookingWindow(QMainWindow):
             self._run_in_worker("空き枠を検出、自動購入中...", self._execute_errands_job)
             return
 
-        if self.phase in ("walk_to_errands", "walk_to_cooking"):
+        if self.phase in (
+            "respawn_for_errands",
+            "pitch_reset_for_errands",
+            "walk_to_errands",
+            "respawn_for_cooking",
+            "pitch_reset_for_cooking",
+            "walk_to_cooking",
+        ):
+            return
+
+        if self.phase == "verify_cooking":
+            if self._is_valid_cooking_panel(d):
+                self._cook_move_retries = 0
+                self._cook_no_panel_count = 0
+                self.phase = "cooking"
+                self.next_cook_check_at = now + 0.5
+                self._log("料理パネルの認識に成功しました。自動料理を再開します。")
+                self.status_label.setText("料理パネル復帰確認、監視を再開")
+                return
+            can_retry = (
+                self.cfg.retry_on_panel_fail
+                and self._cook_move_retries < self.cfg.max_move_retries
+                and (self._can_use_respawn() or self._has_combo_macro(self.walk_back_combo))
+            )
+            if can_retry:
+                self._cook_move_retries += 1
+                self._log(
+                    f"料理パネル認識失敗のため Respawn してやり直します ({self._cook_move_retries}/{self.cfg.max_move_retries})"
+                )
+                self._start_return_to_cooking()
+                return
+            self._log("警告: リトライ後も料理パネルを認識できませんでした。30s 後に再確認します。")
+            self._cook_move_retries = 0
+            self.phase = "cooking"
+            self.next_cook_check_at = now + COOKING_CALIBRATION_INTERVAL_SEC
+            self.status_label.setText("料理パネル未検出（待機中）")
             return
 
         if self.phase == "ordering":
-            self.next_errands_at = now + self.cfg.errands_interval_min * 60.0
             self._run_in_worker("発注を実行中...", self._execute_errands_job)
             return
 
         if self.cfg.enable_errands and now >= self.next_errands_at:
-            self.status_label.setText("発注サイクルを実行中...")
-            if self._start_walk_macro(self.walk_to_combo, "walk_to_errands"):
-                return
-            self.phase = "ordering"
+            self.status_label.setText("発注サイクルへ移動中...")
+            self._errands_move_retries = 0
+            self._start_go_to_errands(use_pitch_reset=self.cfg.reset_pitch_before_errands)
             return
 
         if now < self.next_cook_check_at:

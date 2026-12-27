@@ -362,8 +362,8 @@ def detect_cooking_panel(rgb: np.ndarray) -> CookingDetection:
     for ry1, ry2 in row_ranges:
         for col in range(4):
             slot_idx += 1
-            rx1 = 0.044 + col * 0.236
-            rx2 = rx1 + 0.202
+            rx1 = 0.024 + col * 0.238
+            rx2 = rx1 + 0.222
             bx1 = max(0.0, panel.x1 + rx1 * pw)
             bx2 = min(1.0, panel.x1 + rx2 * pw)
             by1 = max(0.0, panel.y1 + ry1 * ph)

@@ -116,6 +116,19 @@ class CookingConfig:
     walk_to_errands_steps: list[MacroStep] = field(default_factory=list)
     walk_to_cooking_steps: list[MacroStep] = field(default_factory=list)
 
+    enable_respawn: bool = True
+    respawn_btn_x: float = 0.4682
+    respawn_btn_y: float = 0.7869
+    respawn_btn_calibrated: bool = True
+    respawn_menu_wait_sec: float = 0.65
+    respawn_post_wait_sec: float = 1.50
+    reset_pitch_before_errands: bool = False
+    retry_on_panel_fail: bool = True
+    max_move_retries: int = 3
+    reset_pitch_macro_name: str = "視点リセット（上端→水平）"
+    walk_to_errands_macro_name: str = "原点 → Errands（調達板）"
+    walk_to_cooking_macro_name: str = "原点 → 料理板"
+
 
 def default_cooking_config() -> CookingConfig:
     """Build defaults aligned with the user's Pokopoko Farm Cooking & Errands layout."""
@@ -314,6 +327,19 @@ def load_cooking_config(path: Path = CONFIG_PATH) -> CookingConfig:
 
         cfg.walk_to_errands_steps = [_step_from_dict(s) for s in data.get("walk_to_errands_steps", [])]
         cfg.walk_to_cooking_steps = [_step_from_dict(s) for s in data.get("walk_to_cooking_steps", [])]
+
+        cfg.enable_respawn = bool(data.get("enable_respawn", base.enable_respawn))
+        cfg.respawn_btn_x = max(0.0, min(1.0, float(data.get("respawn_btn_x", base.respawn_btn_x))))
+        cfg.respawn_btn_y = max(0.0, min(1.0, float(data.get("respawn_btn_y", base.respawn_btn_y))))
+        cfg.respawn_btn_calibrated = bool(data.get("respawn_btn_calibrated", base.respawn_btn_calibrated))
+        cfg.respawn_menu_wait_sec = max(0.25, min(3.0, float(data.get("respawn_menu_wait_sec", base.respawn_menu_wait_sec))))
+        cfg.respawn_post_wait_sec = max(0.20, min(10.0, float(data.get("respawn_post_wait_sec", base.respawn_post_wait_sec))))
+        cfg.reset_pitch_before_errands = bool(data.get("reset_pitch_before_errands", base.reset_pitch_before_errands))
+        cfg.retry_on_panel_fail = bool(data.get("retry_on_panel_fail", base.retry_on_panel_fail))
+        cfg.max_move_retries = max(0, min(10, int(data.get("max_move_retries", base.max_move_retries))))
+        cfg.reset_pitch_macro_name = str(data.get("reset_pitch_macro_name", base.reset_pitch_macro_name))
+        cfg.walk_to_errands_macro_name = str(data.get("walk_to_errands_macro_name", base.walk_to_errands_macro_name))
+        cfg.walk_to_cooking_macro_name = str(data.get("walk_to_cooking_macro_name", base.walk_to_cooking_macro_name))
         return cfg
     except Exception:  # noqa: BLE001
         return default_cooking_config()

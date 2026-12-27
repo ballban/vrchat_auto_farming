@@ -66,6 +66,7 @@ class MacroWindow(QMainWindow):
         self.current_preset: MacroPreset = self.presets[0]
         self.runner: MacroRunner | None = None
         self._loading_editor = False
+        self._loading_preset = False
         self._is_single_step = False
 
         self.progressSignal.connect(self._on_progress)
@@ -219,6 +220,7 @@ class MacroWindow(QMainWindow):
         self.loop_count_spin = QSpinBox()
         self.loop_count_spin.setRange(0, 9999)
         self.loop_count_spin.setSpecialValueText("無限")
+        self.loop_count_spin.valueChanged.connect(self._on_loop_changed)
         loop_form.addRow("ループ回数:", self.loop_count_spin)
 
         self.loop_interval_spin = QDoubleSpinBox()
@@ -226,13 +228,14 @@ class MacroWindow(QMainWindow):
         self.loop_interval_spin.setSingleStep(0.5)
         self.loop_interval_spin.setSuffix(" s")
         self.loop_interval_spin.setValue(2.0)
+        self.loop_interval_spin.valueChanged.connect(self._on_loop_changed)
         loop_form.addRow("1周ごとの間隔:", self.loop_interval_spin)
 
         self.start_delay_spin = QDoubleSpinBox()
         self.start_delay_spin.setRange(0.0, 30.0)
         self.start_delay_spin.setSingleStep(0.5)
         self.start_delay_spin.setSuffix(" s")
-        self.start_delay_spin.setValue(1.5)
+        self.start_delay_spin.setValue(1.0)
         loop_form.addRow("開始前ディレイ:", self.start_delay_spin)
 
         self.host_edit = QLineEdit("127.0.0.1")
@@ -285,12 +288,16 @@ class MacroWindow(QMainWindow):
         self.preset_combo.blockSignals(False)
 
     def _load_preset_into_ui(self, preset: MacroPreset) -> None:
-        self.current_preset = preset
-        self.loop_count_spin.setValue(preset.loop_count)
-        self.loop_interval_spin.setValue(preset.loop_interval_sec)
-        self._refresh_table()
-        if preset.steps:
-            self.table.selectRow(0)
+        self._loading_preset = True
+        try:
+            self.current_preset = preset
+            self.loop_count_spin.setValue(preset.loop_count)
+            self.loop_interval_spin.setValue(preset.loop_interval_sec)
+            self._refresh_table()
+            if preset.steps:
+                self.table.selectRow(0)
+        finally:
+            self._loading_preset = False
 
     def _refresh_table(self, select_row: int | None = None) -> None:
         steps = self.current_preset.steps
@@ -392,6 +399,12 @@ class MacroWindow(QMainWindow):
             note=self.note_edit.text(),
         ).normalized()
 
+    def _on_loop_changed(self) -> None:
+        if self._loading_preset:
+            return
+        self._sync_loop_fields()
+        save_preset(self.current_preset)
+
     def _sync_loop_fields(self) -> None:
         self.current_preset.loop_count = self.loop_count_spin.value()
         self.current_preset.loop_interval_sec = self.loop_interval_spin.value()
@@ -399,6 +412,7 @@ class MacroWindow(QMainWindow):
     def _append_step(self, step: MacroStep) -> None:
         self.current_preset.steps.append(step.normalized())
         self._refresh_table(select_row=len(self.current_preset.steps) - 1)
+        save_preset(self.current_preset)
 
     def _apply_editor_to_selection(self) -> None:
         row = self.table.currentRow()
@@ -407,6 +421,7 @@ class MacroWindow(QMainWindow):
             return
         self.current_preset.steps[row] = self._read_editor_step()
         self._refresh_table(select_row=row)
+        save_preset(self.current_preset)
 
     def _move_step(self, delta: int) -> None:
         row = self.table.currentRow()
@@ -416,6 +431,7 @@ class MacroWindow(QMainWindow):
             return
         steps[row], steps[new_row] = steps[new_row], steps[row]
         self._refresh_table(select_row=new_row)
+        save_preset(self.current_preset)
 
     def _duplicate_step(self) -> None:
         row = self.table.currentRow()
@@ -425,6 +441,7 @@ class MacroWindow(QMainWindow):
         copy_step = MacroStep(src.kind, src.target, src.value, src.duration, src.repeat, src.note)
         self.current_preset.steps.insert(row + 1, copy_step)
         self._refresh_table(select_row=row + 1)
+        save_preset(self.current_preset)
 
     def _delete_step(self) -> None:
         row = self.table.currentRow()
@@ -433,6 +450,7 @@ class MacroWindow(QMainWindow):
         del self.current_preset.steps[row]
         next_row = min(row, len(self.current_preset.steps) - 1)
         self._refresh_table(select_row=next_row if next_row >= 0 else None)
+        save_preset(self.current_preset)
 
     def _new_preset(self) -> None:
         name, ok = QInputDialog.getText(self, "新規プリセット", "プリセット名を入力してください:")
