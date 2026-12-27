@@ -1742,6 +1742,16 @@ class AutoCookingWindow(QMainWindow):
                         return "cook"
                     return "cook"
             if cur_tab_name in enabled_tabs_set:
+                row_diag = {
+                    k: (round(v[0].box.x1, 3), round(v[0].box.y1, 3), v[1])
+                    for k, v in det.cook_row_targets.items()
+                }
+                if pending_rows and not det.cook_row_targets:
+                    self.logSignal.emit(
+                        f"デバッグ ({cur_tab_name}): 料理行未検出 rows={row_diag} btns={len(det.cook_buttons)} "
+                        f"panel=({det.panel.x1:.3f},{det.panel.y1:.3f},{det.panel.x2:.3f},{det.panel.y2:.3f}) "
+                        f"frame={frame.shape[1]}x{frame.shape[0]}"
+                    )
                 self._cook_skipped_tabs.add(cur_tab_name)
 
         # 4. Rotate only to enabled tabs that still have remaining quota and haven't been checked this pass.

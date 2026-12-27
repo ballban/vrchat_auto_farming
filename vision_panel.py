@@ -115,7 +115,11 @@ def _downsample(rgb: np.ndarray, max_width: int = 250) -> np.ndarray:
 
 
 def find_panel_bbox(rgb: np.ndarray, min_coverage: float = 0.25) -> BoxNorm | None:
-    """Locate the warm-cream Pokopoko Farm board in normalized [0, 1] coordinates."""
+    """Locate the warm-cream Pokopoko Farm board in normalized [0, 1] coordinates.
+
+    Uses the largest connected cream component so background furniture (such as the
+    warm-tan counter bar at the bottom of the screen) cannot stretch the panel bbox.
+    """
     if rgb.size == 0:
         return None
     s = _downsample(rgb, max_width=250)
@@ -128,22 +132,34 @@ def find_panel_bbox(rgb: np.ndarray, min_coverage: float = 0.25) -> BoxNorm | No
         & (r - b <= 68)
         & (np.abs(r - g) <= 28)
     )
-    # Also include green active-tab pixels so a selected tab on row 1 does not shift y1 down.
     green_ui = (g - r > 22) & (g - b > 35) & (g > 115)
-    board_mask = cream | green_ui
-    row_cov = board_mask.mean(axis=1)
-    col_cov = cream.mean(axis=0)
-    ys = np.where(row_cov > min_coverage)[0]
-    xs = np.where(col_cov > min_coverage)[0]
-    if len(ys) < 12 or len(xs) < 12:
-        return None
-
     sh, sw = cream.shape
-    x1, x2 = float(xs[0]) / sw, float(xs[-1] + 1) / sw
-    y1, y2 = float(ys[0]) / sh, float(ys[-1] + 1) / sh
-    if (x2 - x1) < 0.25 or (y2 - y1) < 0.30:
+    min_area = max(300, int(sh * sw * 0.05))
+    blobs = _find_blobs(cream, min_px=min_area)
+    blobs = [
+        item for item in blobs
+        if item[0].w >= 0.25 and item[0].h >= 0.30
+    ]
+    if not blobs:
         return None
-    return BoxNorm(x1, y1, x2, y2)
+    blobs.sort(key=lambda item: item[1], reverse=True)
+    box = blobs[0][0]
+
+    # Expand y1 slightly upward only if green active-tab pixels sit immediately above
+    # the cream body inside [x1, x2] (prevents a selected Row 1 tab from shifting y1 down).
+    ix1 = max(0, int(box.x1 * sw))
+    ix2 = min(sw, int(box.x2 * sw))
+    iy1 = max(0, int(box.y1 * sh))
+    max_up = max(1, int(box.h * 0.06 * sh))
+    new_iy1 = iy1
+    if ix2 > ix1:
+        for y in range(iy1 - 1, max(-1, iy1 - max_up - 1), -1):
+            if float(green_ui[y, ix1:ix2].mean()) >= 0.08:
+                new_iy1 = y
+            else:
+                break
+    y1 = float(new_iy1) / sh
+    return BoxNorm(box.x1, y1, box.x2, box.y2)
 
 
 def _find_blobs(mask: np.ndarray, min_px: int = 15) -> list[tuple[BoxNorm, int]]:
@@ -217,62 +233,93 @@ def _derive_appliance_tabs(panel: BoxNorm) -> dict[str, DetectedTarget]:
 
 
 def _derive_cook_rows(rgb: np.ndarray, panel: BoxNorm) -> dict[int, tuple[DetectedTarget, bool]]:
-    """Detect actual Cook buttons (bright-green craftable OR muted-olive disabled) for rows 1..3."""
-    s = _downsample(rgb, max_width=250)
-    r, g, b = s[:, :, 0], s[:, :, 1], s[:, :, 2]
-    sh, sw = s.shape[:2]
+    """Detect actual Cook buttons (bright-green craftable OR muted-olive disabled) for rows 1..3.
+
+    Crops the Cook column directly from the full-resolution frame and downsamples relative
+    to the crop width so buttons remain crisp even on large displays (avoids screen-wide
+    ::10 aliasing). Detects bright-green craftable buttons separately from muted-olive
+    disabled buttons so warm gold/tan recipe row borders (where R > G) never merge onto
+    a green Cook button.
+    """
+    full_h, full_w = rgb.shape[:2]
     pw, ph = panel.w, panel.h
 
-    # Match both bright-green (craftable) and muted-olive (disabled/shortage) Cook buttons.
-    cook_like = (
-        ((g - r > 22) & (g - b > 35) & (g > 115))
-        | ((r > 175) & (g > 175) & (b > 115) & (b < 168) & (np.abs(r - g) < 24) & (g - b > 28))
+    # Restrict strictly to the Cook button column (left of Pour/Serve, right of dish names).
+    cx1_norm = max(0.0, panel.x1 + 0.59 * pw)
+    cx2_norm = min(1.0, panel.x1 + 0.80 * pw)
+    cy1_norm = max(0.0, panel.y1 + 0.28 * ph)
+    cy2_norm = min(1.0, panel.y1 + 0.80 * ph)
+
+    px1 = max(0, min(full_w - 1, int(cx1_norm * full_w)))
+    px2 = max(px1 + 1, min(full_w, int(cx2_norm * full_w)))
+    py1 = max(0, min(full_h - 1, int(cy1_norm * full_h)))
+    py2 = max(py1 + 1, min(full_h, int(cy2_norm * full_h)))
+
+    crop = rgb[py1:py2, px1:px2]
+    if crop.size == 0:
+        return {}
+    # Keep crop around ~64px wide (Cook buttons ~36-42px wide -> crisp gaps, fast labeling).
+    step = max(1, crop.shape[1] // 64)
+    s = crop[::step, ::step, :].astype(np.int16)
+    r, g, b = s[:, :, 0], s[:, :, 1], s[:, :, 2]
+    sh, sw = s.shape[:2]
+    crop_w_norm = (px2 - px1) / full_w
+    crop_h_norm = (py2 - py1) / full_h
+
+    green_mask = (g - r > 22) & (g - b > 35) & (g > 115)
+    # Require olive (G >= R - 2) so warm gold/brown horizontal borders (R >> G) do not match.
+    olive_mask = (
+        (r > 170)
+        & (g > 170)
+        & (b > 115)
+        & (b < 168)
+        & (g - r >= -2)
+        & (g - r <= 22)
+        & (g - b > 28)
     )
 
-    # Restrict strictly to the Cook button column (left of Pour/Serve, right of dish names).
-    x_min = max(0, int((panel.x1 + 0.62 * pw) * sw))
-    x_max = min(sw, int((panel.x1 + 0.78 * pw) * sw))
-    y_min = max(0, int((panel.y1 + 0.28 * ph) * sh))
-    y_max = min(sh, int((panel.y1 + 0.80 * ph) * sh))
-    mask = np.zeros_like(cook_like)
-    mask[y_min:y_max, x_min:x_max] = cook_like[y_min:y_max, x_min:x_max]
+    panel_area_px = max(1.0, (sw / max(0.05, crop_w_norm / pw)) * (sh / max(0.05, crop_h_norm / ph)))
+    cook_min_px = max(25, int(panel_area_px * 0.004))
 
-    panel_area_px = max(1.0, (pw * sw) * (ph * sh))
-    cook_min_px = max(15, int(panel_area_px * 0.005))
+    def _to_full_norm(bx: BoxNorm) -> BoxNorm:
+        return BoxNorm(
+            (px1 + bx.x1 * (px2 - px1)) / full_w,
+            (py1 + bx.y1 * (py2 - py1)) / full_h,
+            (px1 + bx.x2 * (px2 - px1)) / full_w,
+            (py1 + bx.y2 * (py2 - py1)) / full_h,
+        )
 
-    raw_blobs: list[tuple[BoxNorm, int]] = []
-    for box, area in _find_blobs(mask, min_px=cook_min_px):
-        if box.h / ph < 0.042 or box.w / pw < 0.050 or box.w / pw > 0.16:
+    def _collect_buttons(src: np.ndarray) -> list[BoxNorm]:
+        raw: list[BoxNorm] = []
+        for local_box, _area in _find_blobs(src, min_px=cook_min_px):
+            box = _to_full_norm(local_box)
+            if box.h / ph < 0.042 or box.w / pw < 0.050 or box.w / pw > 0.17:
+                continue
+            raw.append(box)
+        raw.sort(key=lambda bx: bx.cy)
+        merged: list[BoxNorm] = []
+        for box in raw:
+            if merged and abs(box.cy - merged[-1].cy) < 0.06 * ph:
+                prev = merged[-1]
+                merged[-1] = BoxNorm(
+                    min(prev.x1, box.x1),
+                    min(prev.y1, box.y1),
+                    max(prev.x2, box.x2),
+                    max(prev.y2, box.y2),
+                )
+            else:
+                merged.append(box)
+        return merged
+
+    found: list[tuple[BoxNorm, bool]] = [(bx, True) for bx in _collect_buttons(green_mask)]
+    for obx in _collect_buttons(olive_mask):
+        if any(abs(obx.cy - gbx.cy) < 0.06 * ph for gbx, _ in found):
             continue
-        raw_blobs.append((box, area))
-    raw_blobs.sort(key=lambda item: item[0].cy)
-
-    # Merge any vertically adjacent split pieces belonging to the same button row.
-    merged: list[BoxNorm] = []
-    for box, _area in raw_blobs:
-        if merged and abs(box.cy - merged[-1].cy) < 0.06 * ph:
-            prev = merged[-1]
-            merged[-1] = BoxNorm(
-                min(prev.x1, box.x1),
-                min(prev.y1, box.y1),
-                max(prev.x2, box.x2),
-                max(prev.y2, box.y2),
-            )
-        else:
-            merged.append(box)
+        found.append((obx, False))
+    found.sort(key=lambda item: item[0].cy)
 
     rows: dict[int, tuple[DetectedTarget, bool]] = {}
-    for idx, box in enumerate(merged[:3], 1):
-        bx1 = max(0, min(sw - 1, int(box.x1 * sw)))
-        bx2 = max(bx1 + 1, min(sw, int(box.x2 * sw)))
-        by1 = max(0, min(sh - 1, int(box.y1 * sh)))
-        by2 = max(by1 + 1, min(sh, int(box.y2 * sh)))
-        patch = s[by1:by2, bx1:bx2]
-        craftable = False
-        if patch.size > 0:
-            g_minus_r = float((patch[:, :, 1] - patch[:, :, 0]).mean())
-            g_minus_b = float((patch[:, :, 1] - patch[:, :, 2]).mean())
-            craftable = (g_minus_r >= 22.0) and (g_minus_b >= 35.0)
+    for idx, (box, craftable) in enumerate(found[:3], 1):
         rows[idx] = (DetectedTarget("cook", f"Row {idx}", box, box.cx, box.cy), craftable)
     return rows
 
