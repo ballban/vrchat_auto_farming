@@ -277,6 +277,24 @@ def _derive_cook_rows(rgb: np.ndarray, panel: BoxNorm) -> dict[int, tuple[Detect
     return rows
 
 
+def _find_cooking_divider_rel_y(rgb: np.ndarray, panel: BoxNorm) -> float | None:
+    """Locate the dark horizontal divider separating the 2x4 campfire grid from recipes."""
+    h, w = rgb.shape[:2]
+    pw, ph = panel.w, panel.h
+    x1 = max(0, int((panel.x1 + 0.05 * pw) * w))
+    x2 = min(w, int((panel.x1 + 0.95 * pw) * w))
+    y_lo = max(0, int((panel.y1 + 0.255 * ph) * h))
+    y_hi = min(h, int((panel.y1 + 0.340 * ph) * h))
+    if y_hi <= y_lo or x2 <= x1:
+        return None
+    strip = rgb[y_lo:y_hi, x1:x2].astype(np.int16)
+    dark_frac = (strip.mean(axis=2) < 165).mean(axis=1)
+    idxs = np.where(dark_frac > 0.55)[0]
+    if len(idxs) == 0:
+        return None
+    return ((y_lo + int(idxs[0])) / h - panel.y1) / ph
+
+
 def detect_cooking_panel(rgb: np.ndarray) -> CookingDetection:
     """Detect the Cooking panel and all live green Take / Cook / Tab elements."""
     panel = find_panel_bbox(rgb)
@@ -330,15 +348,22 @@ def detect_cooking_panel(rgb: np.ndarray) -> CookingDetection:
             )
 
     # 2. Classify all 8 campfire slots (2 rows x 4 cols) dynamically as ready / cooking / locked / empty.
+    #    Anchor Row 2 above the dark horizontal divider so perspective tilt never hits the gold recipe border.
     #    Detect Take buttons per slot at full resolution so adjacent green cards never merge.
     sh_full, sw_full = rgb.shape[:2]
-    row_ranges = ((0.126, 0.205), (0.215, 0.293))
+    div_rel_y = _find_cooking_divider_rel_y(rgb, panel)
+    div_y = div_rel_y if div_rel_y is not None else 0.295
+    r2_y2 = max(0.240, div_y - 0.012)
+    r2_y1 = max(0.180, r2_y2 - 0.072)
+    r1_y2 = r2_y1 - 0.010
+    r1_y1 = max(0.115, r1_y2 - 0.072)
+    row_ranges = ((r1_y1, r1_y2), (r2_y1, r2_y2))
     slot_idx = 0
     for ry1, ry2 in row_ranges:
         for col in range(4):
             slot_idx += 1
-            rx1 = 0.040 + col * 0.236
-            rx2 = rx1 + 0.210
+            rx1 = 0.044 + col * 0.236
+            rx2 = rx1 + 0.202
             bx1 = max(0.0, panel.x1 + rx1 * pw)
             bx2 = min(1.0, panel.x1 + rx2 * pw)
             by1 = max(0.0, panel.y1 + ry1 * ph)
@@ -385,7 +410,7 @@ def detect_cooking_panel(rgb: np.ndarray) -> CookingDetection:
                 )
             elif dark_frac >= 0.35:
                 state = "locked"
-            elif sat_frac >= 0.015 or orange_frac >= 0.02:
+            elif sat_frac >= 0.008 or orange_frac >= 0.008:
                 state = "cooking"
                 result.cooking_bars.append(
                     DetectedTarget("cooking_bar", f"Cooking {slot_idx}", box, box.cx, box.cy)
