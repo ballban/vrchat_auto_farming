@@ -119,10 +119,10 @@ class MainLauncherWindow(QMainWindow):
 
         layout.addWidget(
             ToolCard(
-                title="自動料理 & 15分定期発注",
-                badge="料理OK / 発注検証中",
-                badge_color="#f5b951",
-                description="パネルと Take/Cook ボタンを動的に認識。調理器具ごとの 1/2/3 料理行選択、満枠時の静黙待機、および Errands 定期発注に対応。",
+                title="自動料理 & 定期発注（自動購入）",
+                badge="料理OK / 購入単独対応",
+                badge_color="#5ce0a8",
+                description="パネルと Take/Cook ボタンを動的に認識。調理器具ごとの 1/2/3 料理行選択、満枠時の静黙待機、および Errands 自動購入（単独放置／連携）に対応。",
                 button_text="料理を起動",
                 on_launch=self._open_cooking,
             )

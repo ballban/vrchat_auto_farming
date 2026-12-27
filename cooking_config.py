@@ -105,8 +105,9 @@ class CookingConfig:
     tab_rows: dict[str, list[int]] = field(default_factory=dict)
 
     enable_errands: bool = True
-    errands_interval_min: float = 15.0
-    errands_max_slots: int = 5
+    errands_interval_min: float = 12.0
+    errands_check_interval_sec: float = 60.0
+    errands_max_slots: int = 12
     errands_slot_rects: list[RectNorm] = field(default_factory=list)
     errands_order_points: list[PointNorm] = field(default_factory=list)
     errands_rules: list[ErrandsRowRule] = field(default_factory=list)
@@ -234,6 +235,7 @@ def load_cooking_config(path: Path = CONFIG_PATH) -> CookingConfig:
             enable_tab_scan=bool(data.get("enable_tab_scan", base.enable_tab_scan)),
             enable_errands=bool(data.get("enable_errands", base.enable_errands)),
             errands_interval_min=float(data.get("errands_interval_min", base.errands_interval_min)),
+            errands_check_interval_sec=float(data.get("errands_check_interval_sec", base.errands_check_interval_sec)),
             errands_max_slots=int(data.get("errands_max_slots", base.errands_max_slots)),
         )
 

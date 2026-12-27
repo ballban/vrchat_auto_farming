@@ -47,6 +47,7 @@ class DetectedTarget:
     click_x: float
     click_y: float
     area_px: int = 0
+    enabled: bool = True
 
 
 @dataclass
@@ -64,11 +65,28 @@ class CookingDetection:
 class ErrandsDetection:
     panel: BoxNorm | None = None
     slots: list[tuple[BoxNorm, bool]] = field(default_factory=list)
+    slot_states: list[str] = field(default_factory=list)  # "occupied" | "locked" | "empty"
     order_buttons: list[DetectedTarget] = field(default_factory=list)
 
     @property
+    def occupied_count(self) -> int:
+        if self.slot_states:
+            return sum(1 for st in self.slot_states if st == "occupied")
+        return sum(1 for _box, occ in self.slots if occ)
+
+    @property
+    def locked_count(self) -> int:
+        return sum(1 for st in self.slot_states if st == "locked")
+
+    @property
     def empty_count(self) -> int:
+        if self.slot_states:
+            return sum(1 for st in self.slot_states if st == "empty")
         return sum(1 for _box, occ in self.slots if not occ)
+
+    @property
+    def orderable_count(self) -> int:
+        return sum(1 for btn in self.order_buttons if btn.enabled)
 
 
 def _downsample(rgb: np.ndarray, max_width: int = 250) -> np.ndarray:
@@ -338,47 +356,321 @@ def detect_cooking_panel(rgb: np.ndarray) -> CookingDetection:
     return result
 
 
-def detect_errands_panel(rgb: np.ndarray, slot_count: int = 5) -> ErrandsDetection:
-    """Detect the Errands board, top-row order slots, and Order button positions."""
-    panel = find_panel_bbox(rgb)
+def find_errands_panel_bbox(rgb: np.ndarray) -> BoxNorm | None:
+    """Locate the Errands cream board as the largest connected cream region.
+
+    Isolating the largest component prevents adjacent boards (Shipping / Gacha)
+    or bright snowy background from expanding the bounding box across the screen.
+    """
+    if rgb.size == 0:
+        return None
+    s = _downsample(rgb, max_width=250)
+    r, g, b = s[:, :, 0], s[:, :, 1], s[:, :, 2]
+    cream = (
+        (r >= 195)
+        & (g >= 185)
+        & (b >= 140)
+        & (r - b >= 12)
+        & (r - b <= 68)
+        & (np.abs(r - g) <= 28)
+    )
+    sh, sw = cream.shape
+    min_area = max(300, int(sh * sw * 0.08))
+    blobs = _find_blobs(cream, min_px=min_area)
+    if not blobs:
+        return None
+    blobs.sort(key=lambda item: item[1], reverse=True)
+    box = blobs[0][0]
+    if box.w < 0.25 or box.h < 0.30:
+        return None
+    return box
+
+
+def _fit_errands_top_edges(
+    rgb_i: np.ndarray,
+    panel: BoxNorm,
+    y_top: int,
+    y_bot: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit linear left/right inner edges of the Errands board above the item list."""
+    h, w = rgb_i.shape[:2]
+    pw = panel.w
+    cx_px = int((panel.x1 + 0.52 * pw) * w)
+    is_wood = (
+        (rgb_i[:, :, 0] < 175)
+        & (rgb_i[:, :, 1] < 155)
+        & (rgb_i[:, :, 2] < 130)
+        & (rgb_i[:, :, 0] - rgb_i[:, :, 2] > 10)
+    )
+    step_y = max(2, (y_bot - y_top) // 35)
+    min_run = max(3, int(w * 0.004))
+    left_limit = max(0, int((panel.x1 - 0.05) * w))
+    right_limit = min(w, int((panel.x2 + 0.05) * w))
+
+    ys_fit: list[int] = []
+    lx_fit: list[int] = []
+    rx_fit: list[int] = []
+    for y in range(y_top + max(2, int(h * 0.01)), max(y_top + 3, y_bot - 2), step_y):
+        row = is_wood[y]
+        run = 0
+        lx: int | None = None
+        for x in range(cx_px, left_limit, -1):
+            if row[x]:
+                run += 1
+                if run >= min_run:
+                    lx = x + run - 1
+                    break
+            else:
+                run = 0
+        run = 0
+        rx: int | None = None
+        for x in range(cx_px, right_limit):
+            if row[x]:
+                run += 1
+                if run >= min_run:
+                    rx = x - run + 1
+                    break
+            else:
+                run = 0
+        if lx is not None and rx is not None and (rx - lx) > w * 0.18:
+            ys_fit.append(y)
+            lx_fit.append(lx)
+            rx_fit.append(rx)
+
+    if len(ys_fit) >= 5:
+        ys_arr = np.array(ys_fit, dtype=float)
+        return (
+            np.polyfit(ys_arr, np.array(lx_fit, dtype=float), 1),
+            np.polyfit(ys_arr, np.array(rx_fit, dtype=float), 1),
+        )
+    return (
+        np.array([0.0, panel.x1 * w], dtype=float),
+        np.array([0.0, panel.x2 * w], dtype=float),
+    )
+
+
+def _detect_errands_order_buttons(
+    rgb: np.ndarray,
+    panel: BoxNorm,
+) -> list[DetectedTarget]:
+    """Detect the 5 right-column Order / Full buttons and classify enabled state."""
+    s = _downsample(rgb, max_width=250)
+    r, g, b = s[:, :, 0], s[:, :, 1], s[:, :, 2]
+    sh, sw = s.shape[:2]
+    pw, ph = panel.w, panel.h
+
+    # Match muted-olive ("Full / Wait for deliveries"), bright-green, or warm amber ("Order").
+    olive = (
+        (r > 165)
+        & (r < 235)
+        & (g > 170)
+        & (g < 238)
+        & (b > 105)
+        & (b < 175)
+        & (g - b > 40)
+        & (g - r > -15)
+        & (g - r < 25)
+    )
+    green = (g - r > 22) & (g - b > 35) & (g > 115)
+    amber = (r > 200) & (g > 150) & (b < 130) & (r - b > 80)
+
+    bx1 = max(0, int((panel.x1 + 0.60 * pw) * sw))
+    bx2 = min(sw, int((panel.x1 + 0.98 * pw) * sw))
+    by1 = max(0, int((panel.y1 + 0.22 * ph) * sh))
+    by2 = min(sh, int((panel.y1 + 0.74 * ph) * sh))
+
+    mask = np.zeros_like(olive)
+    mask[by1:by2, bx1:bx2] = (olive | green | amber)[by1:by2, bx1:bx2]
+
+    raw: list[tuple[BoxNorm, int]] = []
+    for box, area in _find_blobs(mask, min_px=25):
+        rel_w = box.w / pw
+        rel_h = box.h / ph
+        if rel_w < 0.08 or rel_w > 0.30 or rel_h < 0.032 or rel_h > 0.13:
+            continue
+        raw.append((box, area))
+    raw.sort(key=lambda item: item[0].cy)
+
+    merged: list[tuple[BoxNorm, int]] = []
+    for box, area in raw:
+        if merged and abs(box.cy - merged[-1][0].cy) < 0.04 * ph:
+            prev, prev_area = merged[-1]
+            merged[-1] = (
+                BoxNorm(
+                    min(prev.x1, box.x1),
+                    min(prev.y1, box.y1),
+                    max(prev.x2, box.x2),
+                    max(prev.y2, box.y2),
+                ),
+                prev_area + area,
+            )
+        else:
+            merged.append((box, area))
+
+    buttons: list[DetectedTarget] = []
+    for idx, (box, area) in enumerate(merged[:5], 1):
+        px1 = max(0, min(sw - 1, int(box.x1 * sw)))
+        px2 = max(px1 + 1, min(sw, int(box.x2 * sw)))
+        py1 = max(0, min(sh - 1, int(box.y1 * sh)))
+        py2 = max(py1 + 1, min(sh, int(box.y2 * sh)))
+        patch = s[py1:py2, px1:px2]
+        enabled = True
+        if patch.size > 0:
+            mr = float(patch[:, :, 0].mean())
+            mg = float(patch[:, :, 1].mean())
+            mb = float(patch[:, :, 2].mean())
+            is_full_olive = (mg - mr < 14.0) and (mg - mb > 35.0) and (mr > 170.0) and (mb > 110.0)
+            is_gray = (abs(mr - mg) < 12.0) and (abs(mg - mb) < 12.0)
+            enabled = not (is_full_olive or is_gray)
+        label = f"Order {idx}" if enabled else f"Full {idx}"
+        buttons.append(DetectedTarget("order", label, box, box.cx, box.cy, area, enabled=enabled))
+    return buttons
+
+
+def detect_errands_panel(rgb: np.ndarray, slot_count: int = 15) -> ErrandsDetection:
+    """Detect the Errands board, 5x3 order slot grid, and 5 Order/Full buttons."""
+    panel = find_errands_panel_bbox(rgb)
     if panel is None:
         return ErrandsDetection()
 
     pw, ph = panel.w, panel.h
-    sh, sw = rgb.shape[:2]
+    h, w = rgb.shape[:2]
     det = ErrandsDetection(panel=panel)
+    det.order_buttons = _detect_errands_order_buttons(rgb, panel)
+    if len(det.order_buttons) < 3:
+        # Avoid false positives when looking away from the Errands board.
+        return ErrandsDetection()
 
-    # Top row order slots sit roughly at rel_y in [0.12, 0.22], rel_x in [0.18, 0.78].
-    band_x1 = panel.x1 + 0.19 * pw
-    band_x2 = panel.x1 + 0.79 * pw
-    slot_w = (band_x2 - band_x1) / max(1, slot_count)
-    sy1 = panel.y1 + 0.125 * ph
-    sy2 = panel.y1 + 0.215 * ph
+    # Locate the top Orders 5x3 grid above row 1's button.
+    grid_y_bottom = det.order_buttons[0].box.y1 if det.order_buttons else panel.y1 + 0.24 * ph
+    y_top = max(0, int(panel.y1 * h))
+    y_bot = min(h, max(y_top + 10, int(grid_y_bottom * h)))
+    rgb_i = rgb.astype(np.int16)
+    l_coef, r_coef = _fit_errands_top_edges(rgb_i, panel, y_top, y_bot)
 
-    for i in range(slot_count):
-        bx1 = band_x1 + i * slot_w + slot_w * 0.10
-        bx2 = band_x1 + (i + 1) * slot_w - slot_w * 0.10
-        box = BoxNorm(bx1, sy1, bx2, sy2)
-        px1 = max(0, min(sw - 1, int(bx1 * sw)))
-        px2 = max(px1 + 1, min(sw, int(bx2 * sw)))
-        py1 = max(0, min(sh - 1, int(sy1 * sh)))
-        py2 = max(py1 + 1, min(sh, int(sy2 * sh)))
-        patch = rgb[py1:py2, px1:px2].astype(np.int16)
-        if patch.size == 0:
-            det.slots.append((box, False))
+    # Compute row bands inside [y_top, y_bot] using tan card + blue progress bar pixels.
+    row_frac: list[float] = []
+    for y in range(y_top, y_bot):
+        lx = np.polyval(l_coef, y)
+        rx = np.polyval(r_coef, y)
+        il = max(0, int(lx + 0.08 * (rx - lx)))
+        ir = min(w, int(lx + 0.92 * (rx - lx)))
+        seg = rgb_i[y, il:ir]
+        if seg.size == 0:
+            row_frac.append(0.0)
             continue
-        dark_frac = float((patch.mean(axis=2) < 170).mean())
-        blue_frac = float(((patch[:, :, 2] - patch[:, :, 0] > 18) & (patch[:, :, 2] > 140)).mean())
-        occupied = (dark_frac >= 0.0025) or (blue_frac >= 0.0025)
-        det.slots.append((box, occupied))
+        card_px = (
+            ((seg[:, 0] >= 210) & (seg[:, 1] >= 195) & (seg[:, 0] - seg[:, 2] >= 36))
+            | ((seg[:, 2] - seg[:, 0] > 18) & (seg[:, 2] > 140))
+        )
+        row_frac.append(float(card_px.mean()))
 
-    # 5 ingredient Order buttons on the right column of the panel.
-    order_cx = panel.x1 + 0.82 * pw
-    row_ys = (0.37, 0.445, 0.52, 0.595, 0.67)
-    for i, ry in enumerate(row_ys, 1):
-        cy = panel.y1 + ry * ph
-        bw, bh = 0.11 * pw, 0.032 * ph
-        box = BoxNorm(order_cx - bw, cy - bh, order_cx + bw, cy + bh)
-        det.order_buttons.append(DetectedTarget("order", f"Order {i}", box, order_cx, cy))
+    min_band_h = max(6, int(h * 0.012))
+    bands: list[tuple[int, int]] = []
+    in_band = False
+    start = 0
+    for i, f in enumerate(row_frac):
+        if f > 0.35 and not in_band:
+            in_band = True
+            start = i
+        elif f <= 0.35 and in_band:
+            in_band = False
+            if i - start >= min_band_h:
+                bands.append((y_top + start, y_top + i))
+    if in_band and len(row_frac) - start >= min_band_h:
+        bands.append((y_top + start, y_bot))
+
+    # Fall back to standard 3-row relative grid if cards are blank/all-empty.
+    grid_h = max(1, y_bot - y_top)
+    if len(bands) != 3:
+        bands = [
+            (y_top + int(0.12 * grid_h), y_top + int(0.34 * grid_h)),
+            (y_top + int(0.37 * grid_h), y_top + int(0.61 * grid_h)),
+            (y_top + int(0.66 * grid_h), y_top + int(0.95 * grid_h)),
+        ]
+
+    # Compute deskewed column bands along the board width.
+    bins = 200
+    u_prof = np.zeros(bins)
+    u_cnt = np.zeros(bins)
+    for ya, yb in bands:
+        step = max(1, (yb - ya) // 12)
+        for y in range(ya, yb, step):
+            lx = np.polyval(l_coef, y)
+            rx = np.polyval(r_coef, y)
+            bw = rx - lx
+            if bw < 30:
+                continue
+            xs = np.clip((lx + (np.arange(bins) + 0.5) / bins * bw).astype(int), 0, w - 1)
+            seg = rgb_i[y, xs]
+            card_px = (
+                ((seg[:, 0] >= 210) & (seg[:, 1] >= 195) & (seg[:, 0] - seg[:, 2] >= 36))
+                | ((seg[:, 2] - seg[:, 0] > 18) & (seg[:, 2] > 140))
+            )
+            u_prof += card_px
+            u_cnt += 1.0
+    u_frac = np.divide(u_prof, np.maximum(1.0, u_cnt))
+
+    cols: list[tuple[float, float]] = []
+    in_col = False
+    for bi, f in enumerate(u_frac):
+        if f > 0.35 and not in_col:
+            in_col = True
+            start = bi
+        elif f <= 0.35 and in_col:
+            in_col = False
+            if bi - start >= 8:
+                cols.append((start / bins, bi / bins))
+    if in_col and bins - start >= 8:
+        cols.append((start / bins, 1.0))
+
+    if len(cols) != 5:
+        cols = [
+            (0.120, 0.245),
+            (0.275, 0.400),
+            (0.430, 0.555),
+            (0.590, 0.715),
+            (0.750, 0.875),
+        ]
+
+    # Classify each slot as "occupied", "locked", or "empty".
+    for ya, yb in bands:
+        yc = 0.5 * (ya + yb)
+        lx = np.polyval(l_coef, yc)
+        rx = np.polyval(r_coef, yc)
+        bw = rx - lx
+        yb_pad = min(y_bot, yb + max(2, int((yb - ya) * 0.14)))
+        for ua, ub in cols:
+            if len(det.slots) >= slot_count:
+                break
+            x1 = max(0, min(w - 1, int(lx + ua * bw)))
+            x2 = max(x1 + 1, min(w, int(lx + ub * bw)))
+            box = BoxNorm(x1 / w, ya / h, x2 / w, yb_pad / h)
+            patch = rgb_i[ya:yb_pad, x1:x2]
+            if patch.size == 0:
+                det.slots.append((box, False))
+                det.slot_states.append("empty")
+                continue
+            bot_patch = patch[int(patch.shape[0] * 0.65) :, :]
+            blue_bar = float(
+                ((bot_patch[:, :, 2] - bot_patch[:, :, 0] > 18) & (bot_patch[:, :, 2] > 140)).mean()
+            )
+            dark_frac = float((patch.mean(axis=2) < 170).mean())
+            ylock = float(
+                (
+                    (patch[:, :, 0] > 215)
+                    & (patch[:, :, 1] > 190)
+                    & (patch[:, :, 2] < 155)
+                    & (patch[:, :, 0] - patch[:, :, 2] > 70)
+                ).mean()
+            )
+            if blue_bar >= 0.012 or dark_frac >= 0.008:
+                state = "occupied"
+            elif ylock >= 0.012:
+                state = "locked"
+            else:
+                state = "empty"
+            det.slots.append((box, state != "empty"))
+            det.slot_states.append(state)
 
     return det
