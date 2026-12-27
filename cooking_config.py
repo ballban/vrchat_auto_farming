@@ -91,7 +91,7 @@ class CookingConfig:
     osc_calibrated: bool = False
     crosshair_x: float = 0.50
     crosshair_y: float = 0.50
-    poll_interval_sec: float = 2.0
+    poll_interval_sec: float = 60.0
     click_gap_sec: float = 0.70
     tab_switch_wait_sec: float = 1.10
     post_take_wait_sec: float = 0.90
@@ -103,6 +103,7 @@ class CookingConfig:
     appliance_tabs: list[ApplianceTabConfig] = field(default_factory=list)
     cook_rules: list[CookRule] = field(default_factory=list)
     tab_rows: dict[str, list[int]] = field(default_factory=dict)
+    tab_row_counts: dict[str, dict[str, int]] = field(default_factory=dict)
 
     enable_errands: bool = True
     errands_interval_min: float = 12.0
@@ -185,6 +186,7 @@ def default_cooking_config() -> CookingConfig:
     ]
 
     tab_rows = {name: [1] for name in APPLIANCE_NAMES}
+    tab_row_counts = {name: {"1": 1, "2": 1, "3": 1} for name in APPLIANCE_NAMES}
 
     return CookingConfig(
         campfire_slots=campfires,
@@ -192,6 +194,7 @@ def default_cooking_config() -> CookingConfig:
         appliance_tabs=tabs,
         cook_rules=cook_rules,
         tab_rows=tab_rows,
+        tab_row_counts=tab_row_counts,
         errands_slot_rects=errands_slot_rects,
         errands_order_points=errands_order_points,
         errands_rules=errands_rules,
@@ -282,6 +285,17 @@ def load_cooking_config(path: Path = CONFIG_PATH) -> CookingConfig:
             }
         else:
             cfg.tab_rows = base.tab_rows
+
+        cfg.tab_row_counts = {name: {"1": 1, "2": 1, "3": 1} for name in APPLIANCE_NAMES}
+        raw_counts = data.get("tab_row_counts")
+        if isinstance(raw_counts, dict):
+            for k, v in raw_counts.items():
+                if not isinstance(v, dict):
+                    continue
+                norm_map = cfg.tab_row_counts.setdefault(str(k), {"1": 1, "2": 1, "3": 1})
+                for rk, rv in v.items():
+                    if str(rk) in ("1", "2", "3"):
+                        norm_map[str(rk)] = max(1, min(15, int(rv)))
 
         if "errands_slot_rects" in data:
             cfg.errands_slot_rects = [RectNorm(**r) for r in data["errands_slot_rects"]]
