@@ -82,6 +82,22 @@ class ErrandsRowRule:
 
 
 @dataclass
+class DishOcrRule:
+    tab: str = "Oven"
+    dish_name: str = ""
+    target_count: int = 1
+    enabled: bool = False
+
+
+@dataclass
+class CookingSlotPreset:
+    slot: int  # 1..8
+    enabled: bool = False
+    tab: str = "Oven"
+    row: int = 1  # 1..3
+
+
+@dataclass
 class CookingConfig:
     osc_host: str = "127.0.0.1"
     osc_port: int = 9000
@@ -102,6 +118,8 @@ class CookingConfig:
     cook_points: list[PointNorm] = field(default_factory=list)
     appliance_tabs: list[ApplianceTabConfig] = field(default_factory=list)
     cook_rules: list[CookRule] = field(default_factory=list)
+    dish_ocr_rules: list[DishOcrRule] = field(default_factory=list)
+    slot_presets: list[CookingSlotPreset] = field(default_factory=list)
     tab_rows: dict[str, list[int]] = field(default_factory=dict)
     tab_row_counts: dict[str, dict[str, int]] = field(default_factory=dict)
 
@@ -128,6 +146,47 @@ class CookingConfig:
     reset_pitch_macro_name: str = "視点リセット（上端→水平）"
     walk_to_errands_macro_name: str = "原点 → Errands（調達板）"
     walk_to_cooking_macro_name: str = "原点 → 料理板"
+
+
+def migrate_slot_presets(
+    appliance_tabs: list[ApplianceTabConfig],
+    tab_rows: dict[str, list[int]],
+    tab_row_counts: dict[str, dict[str, int]],
+) -> list[CookingSlotPreset]:
+    """Build 8 slot presets from legacy tab_rows/tab_row_counts configuration."""
+    presets: list[CookingSlotPreset] = []
+    enabled_tabs = [t.name for t in appliance_tabs if t.enabled]
+    for tab_name in enabled_tabs:
+        counts = tab_row_counts.get(tab_name, {})
+        for row_num in tab_rows.get(tab_name, []):
+            if row_num not in (1, 2, 3):
+                continue
+            qty = max(1, min(8, int(counts.get(str(row_num), 1))))
+            for _ in range(qty):
+                if len(presets) >= 8:
+                    break
+                presets.append(
+                    CookingSlotPreset(
+                        slot=len(presets) + 1,
+                        enabled=True,
+                        tab=tab_name,
+                        row=row_num,
+                    )
+                )
+            if len(presets) >= 8:
+                break
+        if len(presets) >= 8:
+            break
+    while len(presets) < 8:
+        presets.append(
+            CookingSlotPreset(
+                slot=len(presets) + 1,
+                enabled=False,
+                tab="Oven",
+                row=1,
+            )
+        )
+    return presets
 
 
 def default_cooking_config() -> CookingConfig:
@@ -206,6 +265,7 @@ def default_cooking_config() -> CookingConfig:
         cook_points=cook_points,
         appliance_tabs=tabs,
         cook_rules=cook_rules,
+        slot_presets=migrate_slot_presets(tabs, tab_rows, tab_row_counts),
         tab_rows=tab_rows,
         tab_row_counts=tab_row_counts,
         errands_slot_rects=errands_slot_rects,
@@ -290,6 +350,21 @@ def load_cooking_config(path: Path = CONFIG_PATH) -> CookingConfig:
         else:
             cfg.cook_rules = base.cook_rules
 
+        raw_dish_ocr = data.get("dish_ocr_rules")
+        if isinstance(raw_dish_ocr, list):
+            cfg.dish_ocr_rules = [
+                DishOcrRule(
+                    tab=str(r.get("tab", "Oven")),
+                    dish_name=str(r.get("dish_name", "")).strip(),
+                    target_count=max(1, min(8, int(r.get("target_count", 1)))),
+                    enabled=bool(r.get("enabled", False)),
+                )
+                for r in raw_dish_ocr
+                if isinstance(r, dict)
+            ]
+        else:
+            cfg.dish_ocr_rules = []
+
         if "tab_rows" in data and isinstance(data["tab_rows"], dict):
             cfg.tab_rows = {
                 str(k): [int(x) for x in v if int(x) in (1, 2, 3)]
@@ -309,6 +384,34 @@ def load_cooking_config(path: Path = CONFIG_PATH) -> CookingConfig:
                 for rk, rv in v.items():
                     if str(rk) in ("1", "2", "3"):
                         norm_map[str(rk)] = max(1, min(15, int(rv)))
+
+        raw_presets = data.get("slot_presets")
+        if isinstance(raw_presets, list) and len(raw_presets) > 0:
+            loaded_presets: list[CookingSlotPreset] = []
+            for idx, item in enumerate(raw_presets[:8], 1):
+                if not isinstance(item, dict):
+                    continue
+                tab_name = str(item.get("tab", "Oven"))
+                if tab_name not in APPLIANCE_NAMES:
+                    tab_name = "Oven"
+                row_num = int(item.get("row", 1))
+                if row_num not in (1, 2, 3):
+                    row_num = 1
+                loaded_presets.append(
+                    CookingSlotPreset(
+                        slot=idx,
+                        enabled=bool(item.get("enabled", False)),
+                        tab=tab_name,
+                        row=row_num,
+                    )
+                )
+            while len(loaded_presets) < 8:
+                loaded_presets.append(
+                    CookingSlotPreset(slot=len(loaded_presets) + 1, enabled=False, tab="Oven", row=1)
+                )
+            cfg.slot_presets = loaded_presets
+        else:
+            cfg.slot_presets = migrate_slot_presets(cfg.appliance_tabs, cfg.tab_rows, cfg.tab_row_counts)
 
         if "errands_slot_rects" in data:
             cfg.errands_slot_rects = [RectNorm(**r) for r in data["errands_slot_rects"]]

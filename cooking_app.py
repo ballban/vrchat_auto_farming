@@ -42,11 +42,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from cooking_config import APPLIANCE_NAMES, CookingConfig, load_cooking_config, save_cooking_config
+from cooking_config import (
+    APPLIANCE_NAMES,
+    CookingConfig,
+    CookingSlotPreset,
+    load_cooking_config,
+    save_cooking_config,
+)
 from macro_engine import MacroPreset, MacroRunner, list_presets
 from osc_client import VRChatOSCClient
 from panel_clicker import PanelClicker, capture_cursor_normalized
-from timer_ocr import read_cooking_timers
+from timer_ocr import read_cooking_panel_ocr
 from vision_panel import (
     BoxNorm,
     CookingDetection,
@@ -78,6 +84,9 @@ class DynamicPreviewWidget(QWidget):
         self._err_det = ErrandsDetection()
         self._enabled_tabs: set[str] = set()
         self._slot_timers: dict[int, int] = {}
+        self._slot_dish_names: dict[int, str] = {}
+        self._slot_assignments: dict[int, tuple[str, int]] = {}
+        self._recipe_row_names: dict[int, str] = {}
 
     def set_mode(self, mode: str) -> None:
         self._mode = mode
@@ -95,6 +104,9 @@ class DynamicPreviewWidget(QWidget):
         err_det: ErrandsDetection,
         enabled_tabs: set[str] | None = None,
         slot_timers: dict[int, int] | None = None,
+        slot_dish_names: dict[int, str] | None = None,
+        slot_assignments: dict[int, tuple[str, int]] | None = None,
+        recipe_row_names: dict[int, str] | None = None,
     ) -> None:
         h, w, ch = rgb.shape
         self._image = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
@@ -104,6 +116,12 @@ class DynamicPreviewWidget(QWidget):
             self._enabled_tabs = enabled_tabs
         if slot_timers is not None:
             self._slot_timers = slot_timers
+        if slot_dish_names is not None:
+            self._slot_dish_names = slot_dish_names
+        if slot_assignments is not None:
+            self._slot_assignments = slot_assignments
+        if recipe_row_names is not None:
+            self._recipe_row_names = recipe_row_names
         self.update()
 
     def _compute_image_rect(self) -> QRect:
@@ -176,12 +194,24 @@ class DynamicPreviewWidget(QWidget):
                         p.setPen(QPen(QColor(250, 170, 65), 2))
                         p.drawRect(rect)
                         sec = self._slot_timers.get(i)
+                        assigned = self._slot_assignments.get(i)
+                        dname = self._slot_dish_names.get(i, "")
+                        if assigned is not None:
+                            tag_sub = f"{assigned[0]}#{assigned[1]}"
+                        elif dname:
+                            tag_sub = (dname[:10] + "..") if len(dname) > 12 else dname
+                        else:
+                            tag_sub = ""
                         if sec is not None:
                             mm, ss = divmod(max(0, sec), 60)
                             label = f"C{i} {mm}:{ss:02d}"
                         else:
                             label = f"C{i} 調理中"
-                        p.drawText(rect.x() + 2, rect.y() + 12, label)
+                        if tag_sub:
+                            p.drawText(rect.x() + 2, rect.y() + 12, label)
+                            p.drawText(rect.x() + 2, rect.y() + 24, tag_sub)
+                        else:
+                            p.drawText(rect.x() + 2, rect.y() + 12, label)
                     elif state == "locked":
                         p.setPen(QPen(QColor(245, 200, 70), 2))
                         p.drawRect(rect)
@@ -201,7 +231,12 @@ class DynamicPreviewWidget(QWidget):
                 rect = self._to_rect(target.box)
                 p.setPen(QPen(color, 2 if craftable else 1, Qt.PenStyle.SolidLine if craftable else Qt.PenStyle.DashLine))
                 p.drawRect(rect)
-                p.drawText(rect.x() + 2, rect.y() - 3, f"R{row_idx}" + ("✓" if craftable else ""))
+                rname = self._recipe_row_names.get(row_idx, "")
+                rshort = (rname[:14] + "..") if len(rname) > 16 else rname
+                tag = f"R{row_idx}" + ("✓" if craftable else "")
+                if rshort:
+                    tag = f"{tag} {rshort}"
+                p.drawText(rect.x() + 2, rect.y() - 3, tag)
         else:
             e = self._err_det
             if e.panel is not None:
@@ -264,13 +299,16 @@ class AutoCookingWindow(QMainWindow):
         self.next_errands_at = time.monotonic() + self.cfg.errands_interval_min * 60.0
         self.next_errands_check_at = time.monotonic()
         self.tab_cycle_idx = 0
-        self._cook_quota_left: dict[tuple[str, int], int] = {}
         self._cook_skipped_tabs: set[str] = set()
         self._cook_retry_counts: dict[tuple[str, int], int] = {}
         self._cook_failed_rows: set[tuple[str, int]] = set()
-        self._pending_cook_attempt: tuple[str, list[int], int, int, int] | None = None
+        self._pending_cook_attempt: tuple[str, int, list[str], int] | None = None
         self._tab_switch_retries: dict[str, int] = {}
         self._slot_timer_deadlines: dict[int, float] = {}
+        self._slot_dish_names: dict[int, str] = {}
+        self._slot_assignments: dict[int, tuple[str, int]] = {}
+        self._recipe_row_names: dict[int, str] = {}
+        self._recipe_row_tab: str = ""
         self._errands_quota_left: dict[int, int] = {}
         self._errands_no_panel_logged = False
         self._errands_move_retries = 0
@@ -290,9 +328,9 @@ class AutoCookingWindow(QMainWindow):
         self.cook_count = 0
         self.order_count = 0
 
-        self.tab_checkboxes: dict[str, QCheckBox] = {}
-        self.tab_row_checks: dict[str, dict[int, QCheckBox]] = {}
-        self.tab_row_spins: dict[str, dict[int, QSpinBox]] = {}
+        self.slot_preset_checks: list[QCheckBox] = []
+        self.slot_preset_tabs: list[QComboBox] = []
+        self.slot_preset_rows: list[QComboBox] = []
         self._cooking_ui_loading = False
         self._errands_table_loading = False
         self._errands_qty_spins: dict[int, QSpinBox] = {}
@@ -306,7 +344,6 @@ class AutoCookingWindow(QMainWindow):
         self._refresh_windows()
         self._refresh_macro_combos()
         self._populate_errands_rules_table()
-        self._reset_cook_quota()
         self._reset_errands_quota()
         self._ui_loading = False
 
@@ -350,6 +387,10 @@ class AutoCookingWindow(QMainWindow):
         self.test_btn = QPushButton("検出中のボタンをテストクリック")
         self.test_btn.clicked.connect(self._test_click_first_detected)
         action_bar.addWidget(self.test_btn)
+
+        self.ocr_test_btn = QPushButton("料理名 & 時間 OCR")
+        self.ocr_test_btn.clicked.connect(self._test_ocr_now)
+        action_bar.addWidget(self.ocr_test_btn)
 
         self.detect_summary_label = QLabel("パネル未検出")
         self.detect_summary_label.setStyleSheet("color: #aab;")
@@ -396,7 +437,7 @@ class AutoCookingWindow(QMainWindow):
         outer.addWidget(self.log_box)
 
         self._log("動的認識＋瞬間 Tab 左クリック：固定枠・視点調整不要。普段はバックグラウンド監視し、クリック時のみ VRChat を操作してすぐ戻ります。")
-        self._log("ヒント：調理器具タグと 1/2/3 行、発注物品にチェックを入れて「自動料理 & 発注を開始」を押してください。")
+        self._log("ヒント：8枠レシピ設定で各枠の調理器具と料理行を選び、「自動料理 & 発注を開始」を押してください。")
 
     def _build_right_panel(self) -> QWidget:
         panel = QWidget()
@@ -404,59 +445,68 @@ class AutoCookingWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 6, 0)
         layout.setSpacing(8)
 
-        tabs_box = QGroupBox("自動料理：調理器具・料理行・数量（自動保存）")
-        grid = QGridLayout(tabs_box)
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(3)
-        hdr_app = QLabel("調理器具")
-        hdr_app.setStyleSheet("color: #aab; font-size: 11px;")
-        grid.addWidget(hdr_app, 0, 0)
-        for slot_num in (1, 2, 3):
-            hdr = QLabel(f"{slot_num}行目（数量）")
+        slots_box = QGroupBox("自動料理：8枠レシピ設定（自動保存）")
+        sl_layout = QVBoxLayout(slots_box)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(4)
+        for col, text in enumerate(("枠", "有効", "調理器具", "料理行")):
+            hdr = QLabel(text)
             hdr.setStyleSheet("color: #aab; font-size: 11px;")
-            grid.addWidget(hdr, 0, slot_num)
+            grid.addWidget(hdr, 0, col)
 
         self._cooking_ui_loading = True
-        enabled_map = {t.name: t.enabled for t in self.cfg.appliance_tabs}
-        for row_i, name in enumerate(APPLIANCE_NAMES, start=1):
-            chk = QCheckBox(name)
-            chk.setChecked(enabled_map.get(name, name in ("Juicer", "Oven")))
-            chk.toggled.connect(self._sync_enabled_tabs)
-            self.tab_checkboxes[name] = chk
-            grid.addWidget(chk, row_i, 0)
+        self.slot_preset_checks.clear()
+        self.slot_preset_tabs.clear()
+        self.slot_preset_rows.clear()
+        for idx in range(8):
+            preset = (
+                self.cfg.slot_presets[idx]
+                if idx < len(self.cfg.slot_presets)
+                else CookingSlotPreset(slot=idx + 1, enabled=False, tab="Oven", row=1)
+            )
+            lbl = QLabel(f"枠 {idx + 1}")
+            lbl.setStyleSheet("color: #ccd;")
+            grid.addWidget(lbl, idx + 1, 0)
 
-            selected_rows = set(self.cfg.tab_rows.get(name, [1]))
-            counts_map = self.cfg.tab_row_counts.get(name, {})
-            self.tab_row_checks[name] = {}
-            self.tab_row_spins[name] = {}
-            for slot_num in (1, 2, 3):
-                cell = QWidget()
-                cl = QHBoxLayout(cell)
-                cl.setContentsMargins(0, 0, 0, 0)
-                cl.setSpacing(3)
+            chk = QCheckBox()
+            chk.setChecked(preset.enabled)
+            chk.toggled.connect(self._sync_slot_presets)
+            self.slot_preset_checks.append(chk)
+            grid.addWidget(chk, idx + 1, 1)
 
-                rchk = QCheckBox()
-                rchk.setChecked(slot_num in selected_rows)
-                rchk.setToolTip(f"{name} {slot_num}行目を有効化")
-                rchk.toggled.connect(self._sync_enabled_tabs)
-                self.tab_row_checks[name][slot_num] = rchk
-                cl.addWidget(rchk)
+            tab_combo = QComboBox()
+            for app_name in APPLIANCE_NAMES:
+                tab_combo.addItem(app_name)
+            t_idx = tab_combo.findText(preset.tab)
+            tab_combo.setCurrentIndex(t_idx if t_idx >= 0 else 0)
+            tab_combo.setEnabled(preset.enabled)
+            tab_combo.currentIndexChanged.connect(self._sync_slot_presets)
+            self.slot_preset_tabs.append(tab_combo)
+            grid.addWidget(tab_combo, idx + 1, 2)
 
-                spin = QSpinBox()
-                spin.setRange(1, 15)
-                spin.setValue(max(1, min(15, int(counts_map.get(str(slot_num), 1)))))
-                spin.setMinimumWidth(44)
-                spin.setMaximumWidth(56)
-                spin.setEnabled(rchk.isChecked())
-                spin.setToolTip(f"{name} {slot_num}行目の1巡あたりの作成数")
-                spin.valueChanged.connect(self._sync_enabled_tabs)
-                self.tab_row_spins[name][slot_num] = spin
-                cl.addWidget(spin)
+            row_combo = QComboBox()
+            for rn in (1, 2, 3):
+                row_combo.addItem(f"{rn}行目", rn)
+            r_idx = row_combo.findData(preset.row)
+            row_combo.setCurrentIndex(r_idx if r_idx >= 0 else 0)
+            row_combo.setEnabled(preset.enabled)
+            row_combo.currentIndexChanged.connect(self._sync_slot_presets)
+            self.slot_preset_rows.append(row_combo)
+            grid.addWidget(row_combo, idx + 1, 3)
 
-                cl.addStretch(1)
-                grid.addWidget(cell, row_i, slot_num)
+        grid.setColumnStretch(2, 1)
+        sl_layout.addLayout(grid)
+
+        sl_hint = QLabel(
+            "有効な枠の合計構成（例: Oven 1行目×4, Pot 1行目×3）を維持します。"
+            "調理開始時に「どの火台に入ったか」を自動追跡し、回収後は同じ料理を補充します。"
+        )
+        sl_hint.setWordWrap(True)
+        sl_hint.setStyleSheet("color: #aab; font-size: 11px;")
+        sl_layout.addWidget(sl_hint)
         self._cooking_ui_loading = False
-        layout.addWidget(tabs_box)
+        layout.addWidget(slots_box)
 
         rules_box = QGroupBox("自動購入（Errands）：5 物品（自動保存）")
         rl = QVBoxLayout(rules_box)
@@ -607,51 +657,96 @@ class AutoCookingWindow(QMainWindow):
         layout.addStretch(1)
         return panel
 
-    def _sync_enabled_tabs(self) -> None:
+    def _sync_slot_presets(self) -> None:
         if self._cooking_ui_loading:
             return
-        for tab in self.cfg.appliance_tabs:
-            if tab.name in self.tab_checkboxes:
-                tab.enabled = self.tab_checkboxes[tab.name].isChecked()
-        for name, row_map in self.tab_row_checks.items():
-            self.cfg.tab_rows[name] = [n for n in (1, 2, 3) if row_map[n].isChecked()]
-            spin_map = self.tab_row_spins.get(name, {})
-            count_entry = self.cfg.tab_row_counts.setdefault(name, {"1": 1, "2": 1, "3": 1})
-            for n in (1, 2, 3):
-                spin = spin_map.get(n)
-                if spin is not None:
-                    spin.setEnabled(row_map[n].isChecked())
-                    count_entry[str(n)] = max(1, min(15, int(spin.value())))
+        updated: list[CookingSlotPreset] = []
+        for idx in range(8):
+            enabled = self.slot_preset_checks[idx].isChecked()
+            tab_combo = self.slot_preset_tabs[idx]
+            row_combo = self.slot_preset_rows[idx]
+            tab_combo.setEnabled(enabled)
+            row_combo.setEnabled(enabled)
+            tab_name = tab_combo.currentText() or "Oven"
+            row_data = row_combo.currentData()
+            row_num = int(row_data) if row_data in (1, 2, 3) else 1
+            updated.append(CookingSlotPreset(slot=idx + 1, enabled=enabled, tab=tab_name, row=row_num))
+        self.cfg.slot_presets = updated
         save_cooking_config(self.cfg)
-        self._reset_cook_quota()
         self._cook_skipped_tabs.clear()
         self._cook_failed_rows.clear()
         self._cook_retry_counts.clear()
 
     def _enabled_tab_names(self) -> list[str]:
-        return [name for name, chk in self.tab_checkboxes.items() if chk.isChecked()]
+        seen: list[str] = []
+        for p in self.cfg.slot_presets:
+            if p.enabled and p.tab not in seen:
+                seen.append(p.tab)
+        return seen
 
-    def _row_target_qty(self, tab_name: str, row_num: int) -> int:
-        spin = self.tab_row_spins.get(tab_name, {}).get(row_num)
-        if spin is not None:
-            return max(1, min(15, int(spin.value())))
-        return max(1, min(15, int(self.cfg.tab_row_counts.get(tab_name, {}).get(str(row_num), 1))))
-
-    def _selected_rows_for_tab(self, tab_name: str) -> list[int]:
-        row_map = self.tab_row_checks.get(tab_name)
-        if not row_map:
-            return [1]
-        return [n for n in (1, 2, 3) if row_map[n].isChecked()]
-
-    def _selected_cook_targets(self) -> list[tuple[str, int, int]]:
-        targets: list[tuple[str, int, int]] = []
-        for name in self._enabled_tab_names():
-            for row_num in self._selected_rows_for_tab(name):
-                targets.append((name, row_num, self._row_target_qty(name, row_num)))
-        return targets
+    def _target_slot_counts(self) -> dict[tuple[str, int], int]:
+        counts: dict[tuple[str, int], int] = {}
+        for p in self.cfg.slot_presets:
+            if not p.enabled:
+                continue
+            key = (p.tab, p.row)
+            counts[key] = counts.get(key, 0) + 1
+        return counts
 
     def _target_dish_count(self) -> int:
-        return sum(qty for _, _, qty in self._selected_cook_targets())
+        return sum(1 for p in self.cfg.slot_presets if p.enabled)
+
+    def _prune_slot_assignments(self, det: CookingDetection) -> None:
+        if not det.slots:
+            return
+        for idx, (_box, st) in enumerate(det.slots, 1):
+            if st in ("empty", "locked"):
+                self._slot_assignments.pop(idx, None)
+
+    def _attribute_new_slots(
+        self,
+        before_states: list[str],
+        after_det: CookingDetection,
+        tab_name: str,
+        row_num: int,
+        max_count: int,
+    ) -> list[int]:
+        """Match physical slots that changed from 'empty' -> 'cooking'/'ready'."""
+        if not after_det.slots or not before_states or max_count <= 0:
+            return []
+        newly_filled: list[int] = []
+        for idx, (_box, st) in enumerate(after_det.slots, 1):
+            if idx - 1 >= len(before_states):
+                break
+            if before_states[idx - 1] == "empty" and st in ("cooking", "ready"):
+                self._slot_assignments[idx] = (tab_name, row_num)
+                newly_filled.append(idx)
+                if len(newly_filled) >= max_count:
+                    break
+        return newly_filled
+
+    def _slot_deficits(self, det: CookingDetection) -> dict[tuple[str, int], int]:
+        """Return {(tab, row): count_still_needed} against live tracked campfire slots."""
+        targets = self._target_slot_counts()
+        known_active: dict[tuple[str, int], int] = {}
+        for idx, (_box, st) in enumerate(det.slots, 1):
+            if st in ("cooking", "ready") and idx in self._slot_assignments:
+                key = self._slot_assignments[idx]
+                known_active[key] = known_active.get(key, 0) + 1
+        deficits: dict[tuple[str, int], int] = {}
+        for key, target_qty in targets.items():
+            need = max(0, target_qty - known_active.get(key, 0))
+            if need > 0:
+                deficits[key] = need
+        return deficits
+
+    def _format_assignment_summary(self, det: CookingDetection) -> str:
+        items = []
+        for idx, (_box, st) in enumerate(det.slots, 1):
+            if st in ("cooking", "ready") and idx in self._slot_assignments:
+                t, r = self._slot_assignments[idx]
+                items.append(f"C{idx}:{t}#{r}")
+        return ", ".join(items) if items else "未割当"
 
     def _detected_unlocked_slots(self, det: CookingDetection | None = None) -> int:
         d = det if det is not None else self.last_cook_det
@@ -664,25 +759,6 @@ class AutoCookingWindow(QMainWindow):
         if total <= 0:
             return 0
         return min(self._detected_unlocked_slots(det), total)
-
-    def _reset_cook_quota(self) -> None:
-        self._cook_quota_left = {
-            (name, row_num): qty
-            for name, row_num, qty in self._selected_cook_targets()
-        }
-
-    def _ensure_cook_quota(self) -> None:
-        targets = self._selected_cook_targets()
-        if targets and not any(self._cook_quota_left.get((name, row_num), 0) > 0 for name, row_num, _ in targets):
-            self._reset_cook_quota()
-
-    def _pending_rows_for_tab(self, tab_name: str, include_failed: bool = False) -> list[int]:
-        return [
-            r
-            for r in self._selected_rows_for_tab(tab_name)
-            if self._cook_quota_left.get((tab_name, r), 0) > 0
-            and (include_failed or (tab_name, r) not in self._cook_failed_rows)
-        ]
 
     def _live_slot_timers(self, now: float | None = None) -> dict[int, int]:
         ts = time.monotonic() if now is None else now
@@ -709,20 +785,40 @@ class AutoCookingWindow(QMainWindow):
         self.next_cook_check_at = now + wait_sec
         return wait_sec
 
-    def _refresh_slot_timers(self, frame: np.ndarray, det: CookingDetection) -> dict[int, int]:
+    def _refresh_panel_ocr(
+        self,
+        frame: np.ndarray,
+        det: CookingDetection,
+        cur_tab_name: str = "",
+    ) -> tuple[dict[int, int], dict[int, str], dict[int, str]]:
+        timers, slot_names, row_names = read_cooking_panel_ocr(
+            frame,
+            det.slots,
+            det.panel,
+            det.cook_row_targets,
+        )
+        now = time.monotonic()
+        active_idxs = {i for i, (_b, st) in enumerate(det.slots, 1) if st == "cooking"}
         if not det.cooking_bars:
             self._slot_timer_deadlines.clear()
-            return {}
-        timers = read_cooking_timers(frame, det.slots)
-        now = time.monotonic()
-        if timers:
-            self._slot_timer_deadlines = {idx: now + sec for idx, sec in timers.items()}
+            self._slot_dish_names.clear()
         else:
-            # Drop stale entries for slots that are no longer cooking.
-            active_idxs = {i for i, (_b, st) in enumerate(det.slots, 1) if st == "cooking"}
-            self._slot_timer_deadlines = {
-                idx: dl for idx, dl in self._slot_timer_deadlines.items() if idx in active_idxs
+            if timers:
+                self._slot_timer_deadlines = {idx: now + sec for idx, sec in timers.items()}
+            else:
+                self._slot_timer_deadlines = {
+                    idx: dl for idx, dl in self._slot_timer_deadlines.items() if idx in active_idxs
+                }
+            self._slot_dish_names = {
+                idx: name for idx, name in slot_names.items() if idx in active_idxs
             }
+        self._recipe_row_names = dict(row_names)
+        self._recipe_row_tab = cur_tab_name
+        return (timers, slot_names, row_names)
+
+    def _refresh_slot_timers(self, frame: np.ndarray, det: CookingDetection) -> dict[int, int]:
+        cur_tab = det.active_tabs[0].label if det.active_tabs else ""
+        timers, _slot_names, _row_names = self._refresh_panel_ocr(frame, det, cur_tab)
         return timers
 
     def _sync_settings(self) -> None:
@@ -1096,8 +1192,8 @@ class AutoCookingWindow(QMainWindow):
     def _on_worker_done(self, msg: str) -> None:
         self.busy = False
         self.last_action_at = time.monotonic()
-        if msg == "respawn_test_ok":
-            self.status_label.setText("Respawn テスト完了")
+        if msg in ("respawn_test_ok", "ocr_test_ok", "ocr_fail"):
+            self.status_label.setText("OCR テスト完了" if msg == "ocr_test_ok" else ("OCR テスト失敗" if msg == "ocr_fail" else "Respawn テスト完了"))
             return
         if msg == "respawn_done":
             if not self.running and not self._nav_test_active:
@@ -1238,6 +1334,33 @@ class AutoCookingWindow(QMainWindow):
 
         self._run_in_worker(f"テストクリック中: {target.label}...", _job)
 
+    def _test_ocr_now(self) -> None:
+        if not self.selected_hwnd:
+            self._log("先に VRChat ウィンドウを選択してください。")
+            return
+        if self.busy:
+            self._log("別の処理を実行中のため OCR テストできません。")
+            return
+
+        def _job() -> str:
+            frame = self._capture_latest()
+            if frame is None:
+                self.logSignal.emit("OCR テスト: キャプチャに失敗しました。")
+                return "ocr_fail"
+            det = detect_cooking_panel(frame)
+            if not self._is_valid_cooking_panel(det):
+                self.logSignal.emit("OCR テスト: 料理パネルが見つかりません。")
+                return "ocr_fail"
+            cur_tab = det.active_tabs[0].label if det.active_tabs else ""
+            timers, slot_names, row_names = self._refresh_panel_ocr(frame, det, cur_tab)
+            self._log_timer_summary(timers, slot_names)
+            self._log_recipe_summary(cur_tab, row_names, det.cook_row_targets)
+            if not timers and not slot_names and not row_names:
+                self.logSignal.emit("OCR テスト: 文字を認識できませんでした。")
+            return "ocr_test_ok"
+
+        self._run_in_worker("料理名 & 残り時間を OCR 中...", _job)
+
     def _toggle_running(self) -> None:
         if self.running and self.run_mode == "cooking":
             self.running = False
@@ -1256,6 +1379,10 @@ class AutoCookingWindow(QMainWindow):
             self._pending_cook_attempt = None
             self._tab_switch_retries.clear()
             self._slot_timer_deadlines.clear()
+            self._slot_dish_names.clear()
+            self._slot_assignments.clear()
+            self._recipe_row_names.clear()
+            self._recipe_row_tab = ""
             self.toggle_btn.setText("自動料理 && 発注を開始")
             self.errands_toggle_btn.setEnabled(True)
             self.status_label.setText("停止しました")
@@ -1280,12 +1407,15 @@ class AutoCookingWindow(QMainWindow):
         self._pending_cook_attempt = None
         self._tab_switch_retries.clear()
         self._slot_timer_deadlines.clear()
+        self._slot_dish_names.clear()
+        self._slot_assignments.clear()
+        self._recipe_row_names.clear()
+        self._recipe_row_tab = ""
         self._errands_move_retries = 0
         self._errands_in_place_retries = 0
         self._cook_move_retries = 0
         self._cook_no_panel_count = 0
         self._nav_test_active = False
-        self._reset_cook_quota()
         self._reset_errands_quota()
         self.next_cook_check_at = time.monotonic()
         self.next_errands_at = time.monotonic() + self.cfg.errands_interval_min * 60.0
@@ -1523,13 +1653,95 @@ class AutoCookingWindow(QMainWindow):
                     self.logSignal.emit("警告: クリック後に注文数が増えませんでした（コイン不足または判定ずれの可能性）")
         return "発注完了"
 
-    def _log_timer_summary(self, timers: dict[int, int]) -> None:
-        if not timers:
+    def _log_timer_summary(
+        self,
+        timers: dict[int, int],
+        slot_names: dict[int, str] | None = None,
+    ) -> None:
+        names = slot_names if slot_names is not None else self._slot_dish_names
+        if not timers and not names:
             return
-        min_sec = min(timers.values())
-        mm, ss = divmod(min_sec, 60)
-        detail = ", ".join(f"C{i}:{s // 60}:{s % 60:02d}" for i, s in sorted(timers.items()))
-        self.logSignal.emit(f"残り時間認識: 最短 {mm}:{ss:02d} ({detail})")
+        idxs = sorted(set(timers.keys()) | set(names.keys()))
+        parts = []
+        for i in idxs:
+            nm = names.get(i, "")
+            if i in timers:
+                sec = timers[i]
+                tstr = f"{sec // 60}:{sec % 60:02d}"
+                parts.append(f"C{i}:{nm} {tstr}" if nm else f"C{i}:{tstr}")
+            elif nm:
+                parts.append(f"C{i}:{nm}")
+        if timers:
+            min_sec = min(timers.values())
+            mm, ss = divmod(min_sec, 60)
+            self.logSignal.emit(f"残り時間・料理認識: 最短 {mm}:{ss:02d} ({', '.join(parts)})")
+        else:
+            self.logSignal.emit(f"調理中料理認識: {', '.join(parts)}")
+
+    def _log_recipe_summary(
+        self,
+        cur_tab_name: str,
+        row_names: dict[int, str],
+        cook_row_targets: dict[int, tuple[DetectedTarget, bool]],
+    ) -> None:
+        if not row_names:
+            return
+        parts = []
+        for r_idx in sorted(row_names.keys()):
+            nm = row_names[r_idx]
+            entry = cook_row_targets.get(r_idx)
+            if entry is not None:
+                status = "可" if entry[1] else "不可"
+                parts.append(f"R{r_idx}:{nm}({status})")
+            else:
+                parts.append(f"R{r_idx}:{nm}")
+        tab_lbl = cur_tab_name or "-"
+        self.logSignal.emit(f"メニュー認識 ({tab_lbl}): {', '.join(parts)}")
+
+    def _switch_to_tab_verified(
+        self,
+        clicker: PanelClicker,
+        det: CookingDetection,
+        cur_tab_name: str,
+        target_name: str,
+    ) -> str:
+        tt = det.tab_targets[target_name]
+        clicker.click_point(self.selected_hwnd, tt.click_x, tt.click_y)
+        deadline = time.monotonic() + max(1.8, self.cfg.tab_switch_wait_sec + 1.0)
+        switched_ok = False
+        seen_tab = cur_tab_name
+        while not self.stop_event.is_set():
+            if self.stop_event.wait(0.30):
+                return "停止しました"
+            after = self._capture_latest()
+            if after is not None:
+                ad = detect_cooking_panel(after)
+                if ad.panel is not None and ad.active_tabs:
+                    seen_tab = ad.active_tabs[0].label
+                    if seen_tab == target_name:
+                        switched_ok = True
+                        break
+            if time.monotonic() >= deadline:
+                break
+        if switched_ok:
+            self._tab_switch_retries.pop(target_name, None)
+            self._recipe_row_names.clear()
+            self._recipe_row_tab = target_name
+            self.logSignal.emit(f"調理器具タブを切替確認 -> {target_name}")
+            return "tab"
+        t_retries = self._tab_switch_retries.get(target_name, 0) + 1
+        self._tab_switch_retries[target_name] = t_retries
+        if t_retries < 2:
+            self.logSignal.emit(
+                f"警告: タブ切替未確認 ({seen_tab} -> {target_name}) のため再試行します ({t_retries}/1) | {clicker.last_diag}"
+            )
+            return "retry"
+        self._tab_switch_retries.pop(target_name, None)
+        self._cook_skipped_tabs.add(target_name)
+        self.logSignal.emit(
+            f"警告: タブ {target_name} への切替に失敗したためスキップします | {clicker.last_diag}"
+        )
+        return "tab"
 
     def _poll_batch_cook_verified(
         self,
@@ -1577,29 +1789,28 @@ class AutoCookingWindow(QMainWindow):
 
         # 0. Reconcile any delayed cooking start from the previous attempt BEFORE clicking again (prevents double-cook!).
         if self._pending_cook_attempt is not None:
-            p_tab, p_rows, b_bars, b_empty, b_ready = self._pending_cook_attempt
+            p_tab, p_row, before_states, p_qty = self._pending_cook_attempt
             self._pending_cook_attempt = None
-            cook_delta = max(0, len(det.cooking_bars) - b_bars)
-            empty_delta = max(0, b_empty - det.empty_count)
-            ready_delta = max(0, len(det.take_buttons) - b_ready)
-            late_delta = min(len(p_rows), max(cook_delta, empty_delta, ready_delta))
-            if late_delta > 0:
-                self.cook_count += late_delta
-                for r in p_rows[:late_delta]:
-                    key = (p_tab, r)
-                    if key in self._cook_quota_left:
-                        self._cook_quota_left[key] = max(0, self._cook_quota_left[key] - 1)
-                    self._cook_retry_counts.pop(key, None)
+            filled = self._attribute_new_slots(before_states, det, p_tab, p_row, p_qty)
+            if filled:
+                self.cook_count += len(filled)
+                self._cook_retry_counts.pop((p_tab, p_row), None)
                 self._cook_skipped_tabs.clear()
                 self.statsSignal.emit()
+                slots_str = ",".join(f"C{i}" for i in filled)
                 self.logSignal.emit(
-                    f"遅延反映を検出 ({p_tab}): {late_delta}/{len(p_rows)} を計上し、二重調理を防止しました。"
+                    f"遅延反映を検出 ({p_tab}#{p_row} -> {slots_str}): 二重調理を防止しました。"
                 )
                 return "cook"
 
-        # 1. Batch-click all visible green Take cards in one quick burst, then poll to verify.
+        # 1. Batch-click all visible green Take cards in one quick burst, then verify & prune finished slots.
         if det.take_buttons:
             before_cnt = len(det.take_buttons)
+            ready_labels = [
+                f"C{i}:{self._slot_assignments[i][0]}#{self._slot_assignments[i][1]}"
+                for i, (_b, st) in enumerate(det.slots, 1)
+                if st == "ready" and i in self._slot_assignments
+            ]
             pts = [(tb.click_x, tb.click_y) for tb in det.take_buttons]
             clicker.click_points(self.selected_hwnd, pts, gap_sec=0.45)
             deadline = time.monotonic() + max(1.8, self.cfg.post_take_wait_sec)
@@ -1617,11 +1828,13 @@ class AutoCookingWindow(QMainWindow):
                         if last_remaining < before_cnt:
                             delta = before_cnt - last_remaining
                             self.take_count += delta
+                            self._prune_slot_assignments(ad)
                             self._cook_skipped_tabs.clear()
                             self._cook_failed_rows.clear()
                             self._cook_retry_counts.clear()
                             self.statsSignal.emit()
-                            self.logSignal.emit(f"Take 回収確認 x{delta}（残り {last_remaining}）")
+                            taken_info = f" ({', '.join(ready_labels)})" if ready_labels else ""
+                            self.logSignal.emit(f"Take 回収確認 x{delta}{taken_info}（残り {last_remaining}）")
                             return "take"
                 if time.monotonic() >= deadline:
                     break
@@ -1630,8 +1843,12 @@ class AutoCookingWindow(QMainWindow):
                 return "no_change"
             return "take"
 
+        # Prune any slots that became empty/locked outside our Take handler.
+        self._prune_slot_assignments(det)
+
         # 2. If active cooking dishes already satisfy the target/unlocked slot cap, refresh timers & sleep.
         slot_cap = self._cook_slot_cap(det)
+        cur_tab_name = det.active_tabs[0].label if det.active_tabs else ""
         if slot_cap <= 0 or len(det.cooking_bars) >= slot_cap:
             self._cook_skipped_tabs.clear()
             self._cook_failed_rows.clear()
@@ -1641,183 +1858,134 @@ class AutoCookingWindow(QMainWindow):
                 self._log_timer_summary(timers)
             else:
                 self._slot_timer_deadlines.clear()
+                self._slot_dish_names.clear()
             return "full"
 
-        # Refill cyclic quota once all configured dish quantities have been cooked.
-        self._ensure_cook_quota()
+        # 3. Compute deficits against the 8-slot target lineup using live tracked physical slots.
+        deficits = self._slot_deficits(det)
+        needed_global = max(0, min(det.empty_count, slot_cap - len(det.cooking_bars)))
+        if not deficits or needed_global <= 0:
+            self._cook_skipped_tabs.clear()
+            if det.cooking_bars:
+                timers = self._refresh_slot_timers(frame, det)
+                self._log_timer_summary(timers)
+            return "full"
 
-        # 3. Batch-cook all craftable pending rows on the active tab in a single focus burst.
-        cur_tab_name = det.active_tabs[0].label if det.active_tabs else ""
-        enabled_tabs_set = set(self._enabled_tab_names())
-        needed = max(0, min(det.empty_count, slot_cap - len(det.cooking_bars)))
-        if cur_tab_name and needed > 0:
-            pending_rows = self._pending_rows_for_tab(cur_tab_name)
-            if cur_tab_name in enabled_tabs_set and pending_rows:
-                points: list[tuple[float, float]] = []
-                plan_rows: list[int] = []
-                plan_desc: list[str] = []
-                remaining = needed
-                for row_num in pending_rows:
-                    if remaining <= 0:
-                        break
-                    entry = det.cook_row_targets.get(row_num)
-                    if entry is None:
-                        continue
-                    target, craftable = entry
-                    if not craftable:
-                        continue
-                    left_qty = self._cook_quota_left.get((cur_tab_name, row_num), 0)
-                    if left_qty <= 0:
-                        continue
-                    qty = min(remaining, left_qty)
-                    points.extend([(target.click_x, target.click_y)] * qty)
-                    plan_rows.extend([row_num] * qty)
-                    plan_desc.append(f"{row_num}行目x{qty}")
-                    remaining -= qty
-
-                if points:
-                    before_cook_bars = len(det.cooking_bars)
-                    before_empty = det.empty_count
-                    before_ready = len(det.take_buttons)
-                    self.logSignal.emit(
-                        f"まとめて調理開始 ({cur_tab_name}): {', '.join(plan_desc)}（空き枠 {det.empty_count}）"
-                    )
-                    clicker.click_points(self.selected_hwnd, points, gap_sec=0.45)
-                    timeout_sec = min(5.0, 2.6 + 0.35 * len(points))
-                    delta, after_frame, after_det = self._poll_batch_cook_verified(
-                        len(points),
-                        before_cook_bars,
-                        before_empty,
-                        before_ready,
-                        timeout_sec=timeout_sec,
-                    )
-                    if self.stop_event.is_set():
-                        return "停止しました"
-                    if delta > 0:
-                        self._pending_cook_attempt = None
-                        self.cook_count += delta
-                        for r in plan_rows[:delta]:
-                            key = (cur_tab_name, r)
-                            if key in self._cook_quota_left:
-                                self._cook_quota_left[key] = max(0, self._cook_quota_left[key] - 1)
-                            self._cook_retry_counts.pop(key, None)
-                        self._cook_skipped_tabs.clear()
-                        self.statsSignal.emit()
-                        rem_list = ", ".join(
-                            f"{t}#{r}x{q}" for (t, r), q in self._cook_quota_left.items() if q > 0
-                        ) or "1巡完了"
-                        self.logSignal.emit(
-                            f"調理開始確認 ({cur_tab_name}): {delta}/{len(points)}（残り予定: {rem_list}）| {clicker.last_diag}"
-                        )
-                        if after_frame is not None and after_det is not None:
-                            new_cap = self._cook_slot_cap(after_det)
-                            if new_cap > 0 and len(after_det.cooking_bars) >= new_cap:
-                                timers = self._refresh_slot_timers(after_frame, after_det)
-                                self._log_timer_summary(timers)
-                                return "full"
-                        return "cook"
-
-                    if after_det is not None:
-                        tab_key = (cur_tab_name, plan_rows[0])
-                        retries = self._cook_retry_counts.get(tab_key, 0) + 1
-                        self._cook_retry_counts[tab_key] = retries
-                        if retries < 2:
-                            self._pending_cook_attempt = (
-                                cur_tab_name,
-                                list(plan_rows),
-                                before_cook_bars,
-                                before_empty,
-                                before_ready,
-                            )
-                            self.logSignal.emit(
-                                f"警告: {cur_tab_name} の反応がないため再試行前に再確認します（{retries}/1）| {clicker.last_diag}"
-                            )
-                            return "retry"
-                        self._pending_cook_attempt = None
-                        for r in set(plan_rows):
-                            self._cook_failed_rows.add((cur_tab_name, r))
-                        self.logSignal.emit(
-                            f"警告: {cur_tab_name} は再試行後も変化なし、今回はスキップして続行します | {clicker.last_diag}"
-                        )
-                        return "cook"
-                    return "cook"
-            if cur_tab_name in enabled_tabs_set:
-                row_diag = {
-                    k: (round(v[0].box.x1, 3), round(v[0].box.y1, 3), v[1])
-                    for k, v in det.cook_row_targets.items()
-                }
-                if pending_rows and not det.cook_row_targets:
-                    self.logSignal.emit(
-                        f"デバッグ ({cur_tab_name}): 料理行未検出 rows={row_diag} btns={len(det.cook_buttons)} "
-                        f"panel=({det.panel.x1:.3f},{det.panel.y1:.3f},{det.panel.x2:.3f},{det.panel.y2:.3f}) "
-                        f"frame={frame.shape[1]}x{frame.shape[0]}"
-                    )
-                self._cook_skipped_tabs.add(cur_tab_name)
-
-        # 4. Rotate only to enabled tabs that still have remaining quota and haven't been checked this pass.
-        enabled_tabs = self._enabled_tab_names()
-        if enabled_tabs:
-            pending_tabs = [
-                name
-                for name in enabled_tabs
-                if self._pending_rows_for_tab(name) and name not in self._cook_skipped_tabs
-            ]
-            if not pending_tabs:
-                self._cook_skipped_tabs.clear()
-                self._cook_failed_rows.clear()
-                self._cook_retry_counts.clear()
-                if det.cooking_bars:
-                    timers = self._refresh_slot_timers(frame, det)
-                    self._log_timer_summary(timers)
-                else:
-                    self._slot_timer_deadlines.clear()
-                self.logSignal.emit("料理確認: 対象タブに現在作成可能な料理がないため待機します。")
-                return "idle"
-            for offset in range(len(pending_tabs)):
-                idx = (self.tab_cycle_idx + offset) % len(pending_tabs)
-                target_name = pending_tabs[idx]
-                if target_name == cur_tab_name:
+        # Try cooking one (tab, row) batch on the active tab so physical slot attribution is 100% exact.
+        cur_tab_needs = [
+            (row_num, qty)
+            for (t_name, row_num), qty in deficits.items()
+            if t_name == cur_tab_name and (t_name, row_num) not in self._cook_failed_rows
+        ]
+        if cur_tab_name and cur_tab_needs:
+            cur_tab_needs.sort(key=lambda item: item[0])
+            for row_num, deficit_qty in cur_tab_needs:
+                entry = det.cook_row_targets.get(row_num)
+                if entry is None:
                     continue
-                if target_name not in det.tab_targets:
-                    self._cook_skipped_tabs.add(target_name)
+                target, craftable = entry
+                if not craftable:
                     continue
-                self.tab_cycle_idx = (idx + 1) % max(1, len(pending_tabs))
-                tt = det.tab_targets[target_name]
-                clicker.click_point(self.selected_hwnd, tt.click_x, tt.click_y)
-                deadline = time.monotonic() + max(1.8, self.cfg.tab_switch_wait_sec + 1.0)
-                switched_ok = False
-                seen_tab = cur_tab_name
-                while not self.stop_event.is_set():
-                    if self.stop_event.wait(0.30):
-                        return "停止しました"
-                    after = self._capture_latest()
-                    if after is not None:
-                        ad = detect_cooking_panel(after)
-                        if ad.panel is not None and ad.active_tabs:
-                            seen_tab = ad.active_tabs[0].label
-                            if seen_tab == target_name:
-                                switched_ok = True
-                                break
-                    if time.monotonic() >= deadline:
-                        break
-                if switched_ok:
-                    self._tab_switch_retries.pop(target_name, None)
-                    self.logSignal.emit(f"調理器具タブを切替確認 -> {target_name}")
-                    return "tab"
-                t_retries = self._tab_switch_retries.get(target_name, 0) + 1
-                self._tab_switch_retries[target_name] = t_retries
-                if t_retries < 2:
-                    self.tab_cycle_idx = idx
-                    self.logSignal.emit(
-                        f"警告: タブ切替未確認 ({seen_tab} -> {target_name}) のため再試行します ({t_retries}/1) | {clicker.last_diag}"
-                    )
-                    return "retry"
-                self._tab_switch_retries.pop(target_name, None)
-                self._cook_skipped_tabs.add(target_name)
+                qty = min(needed_global, deficit_qty)
+                if qty <= 0:
+                    continue
+                before_states = [st for _b, st in det.slots]
+                before_cook_bars = len(det.cooking_bars)
+                before_empty = det.empty_count
+                before_ready = len(det.take_buttons)
+                points = [(target.click_x, target.click_y)] * qty
                 self.logSignal.emit(
-                    f"警告: タブ {target_name} への切替に失敗したためスキップします | {clicker.last_diag}"
+                    f"調理開始 ({cur_tab_name}#{row_num} x{qty} / 空き枠 {det.empty_count})"
                 )
-                return "tab"
+                clicker.click_points(self.selected_hwnd, points, gap_sec=0.45)
+                timeout_sec = min(5.0, 2.6 + 0.35 * qty)
+                delta, after_frame, after_det = self._poll_batch_cook_verified(
+                    qty,
+                    before_cook_bars,
+                    before_empty,
+                    before_ready,
+                    timeout_sec=timeout_sec,
+                )
+                if self.stop_event.is_set():
+                    return "停止しました"
+                if delta > 0:
+                    self._pending_cook_attempt = None
+                    filled: list[int] = []
+                    if after_det is not None:
+                        filled = self._attribute_new_slots(before_states, after_det, cur_tab_name, row_num, delta)
+                    self.cook_count += delta
+                    self._cook_retry_counts.pop((cur_tab_name, row_num), None)
+                    self._cook_skipped_tabs.clear()
+                    self.statsSignal.emit()
+                    slots_str = ",".join(f"C{i}" for i in filled) if filled else f"x{delta}"
+                    assign_txt = self._format_assignment_summary(after_det) if after_det is not None else "-"
+                    self.logSignal.emit(
+                        f"調理開始確認 ({cur_tab_name}#{row_num} -> {slots_str}) | 割当: {assign_txt} | {clicker.last_diag}"
+                    )
+                    if after_frame is not None and after_det is not None:
+                        new_cap = self._cook_slot_cap(after_det)
+                        if new_cap > 0 and len(after_det.cooking_bars) >= new_cap:
+                            timers = self._refresh_slot_timers(after_frame, after_det)
+                            self._log_timer_summary(timers)
+                            return "full"
+                    return "cook"
+
+                if after_det is not None:
+                    tab_key = (cur_tab_name, row_num)
+                    retries = self._cook_retry_counts.get(tab_key, 0) + 1
+                    self._cook_retry_counts[tab_key] = retries
+                    if retries < 2:
+                        self._pending_cook_attempt = (cur_tab_name, row_num, before_states, qty)
+                        self.logSignal.emit(
+                            f"警告: {cur_tab_name}#{row_num} の反応がないため再試行前に再確認します（{retries}/1）| {clicker.last_diag}"
+                        )
+                        return "retry"
+                    self._pending_cook_attempt = None
+                    self._cook_failed_rows.add(tab_key)
+                    self.logSignal.emit(
+                        f"警告: {cur_tab_name}#{row_num} は再試行後も変化なし、今回はスキップして続行します | {clicker.last_diag}"
+                    )
+                    return "cook"
+                return "cook"
+
+            self._cook_skipped_tabs.add(cur_tab_name)
+        elif cur_tab_name:
+            self._cook_skipped_tabs.add(cur_tab_name)
+
+        # 4. Rotate to another enabled tab that still has unfilled slots and wasn't skipped this pass.
+        enabled_tabs = self._enabled_tab_names()
+        tabs_with_deficits = [
+            name for name in enabled_tabs
+            if any(
+                t_name == name and (t_name, r_num) not in self._cook_failed_rows
+                for (t_name, r_num) in deficits.keys()
+            )
+        ]
+        pending_tabs = [name for name in tabs_with_deficits if name not in self._cook_skipped_tabs]
+        if not pending_tabs:
+            self._cook_skipped_tabs.clear()
+            self._cook_failed_rows.clear()
+            self._cook_retry_counts.clear()
+            if det.cooking_bars:
+                timers = self._refresh_slot_timers(frame, det)
+                self._log_timer_summary(timers)
+            else:
+                self._slot_timer_deadlines.clear()
+                self._slot_dish_names.clear()
+            self.logSignal.emit("料理確認: 対象タブに現在作成可能な料理がないため待機します。")
+            return "idle"
+
+        for offset in range(len(pending_tabs)):
+            idx = (self.tab_cycle_idx + offset) % len(pending_tabs)
+            target_name = pending_tabs[idx]
+            if target_name == cur_tab_name:
+                continue
+            if target_name not in det.tab_targets:
+                self._cook_skipped_tabs.add(target_name)
+                continue
+            self.tab_cycle_idx = (idx + 1) % max(1, len(pending_tabs))
+            return self._switch_to_tab_verified(clicker, det, cur_tab_name, target_name)
+
         self._cook_skipped_tabs.clear()
         self._cook_failed_rows.clear()
         self._cook_retry_counts.clear()
@@ -1842,12 +2010,20 @@ class AutoCookingWindow(QMainWindow):
         self.last_cook_det = detect_cooking_panel(frame)
         self.last_err_det = detect_errands_panel(frame)
         self._set_preview_mode(self._resolve_preview_mode(self.last_cook_det, self.last_err_det))
+        cur_tab_live = self.last_cook_det.active_tabs[0].label if self.last_cook_det.active_tabs else ""
+        if cur_tab_live and cur_tab_live != self._recipe_row_tab:
+            visible_row_names: dict[int, str] = {}
+        else:
+            visible_row_names = self._recipe_row_names
         self.preview.update_frame(
             frame,
             self.last_cook_det,
             self.last_err_det,
             enabled_tabs=set(self._enabled_tab_names()),
             slot_timers=self._live_slot_timers(),
+            slot_dish_names=self._slot_dish_names,
+            slot_assignments=self._slot_assignments,
+            recipe_row_names=visible_row_names,
         )
         self._update_stats()
 
